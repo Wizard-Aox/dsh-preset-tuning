@@ -47,8 +47,8 @@
         "zh": "注入筛选"
       },
       "description": {
-        "en": "Filter tools and hide skills per agent preset. Hidden tool schemas leave the context entirely; hidden skills shadow out of the catalog while the plugin that provides them keeps running. Rules are applied through a Host service, so a change reaches a running session without a restart.",
-        "zh": "按 agent preset 过滤工具、隐藏技能。被隐藏的工具 schema 完全退出上下文；被隐藏的技能从目录里消失，而提供它的插件照常运行。规则经 Host 服务下发，改完连当前会话都立刻生效，不需要重启。"
+        "en": "Filter tools and hide skills per agent preset, with a settings page. Hidden tool schemas leave the context entirely; hidden skills shadow out of the catalog while the plugin that provides them keeps running. The page groups tools by the plugin that provides them, splits MCP servers from built-in tools, and gives each source a three-state switch (follow per-tool choices, enable all, disable all). Rules are applied through a Host service, so a change reaches a running session without a restart.",
+        "zh": "按 agent preset 过滤工具、隐藏技能，并带一个设置页面。被隐藏的工具 schema 完全退出上下文；被隐藏的技能从目录里消失，而提供它的插件照常运行。页面按提供者把工具分组，MCP 服务器与内置工具分开，每个来源还有一个三态开关（跟随逐个工具、全部启用、全部禁用）。规则经 Host 服务下发，改完连当前会话都立刻生效，不需要重启。"
       },
       "author": "Wizard_Aox",
       "metadata": {
@@ -59,57 +59,20 @@
           "skills",
           "filter",
           "context",
-          "tools-restrict"
-        ],
-        "labels": [
-          "tools",
-          "skills"
-        ],
-        "sortKeys": {}
-      },
-      "versions": [
-        {
-          "version": "0.1.0",
-          "publishTimestamp": 1794096000,
-          "source": {
-            "type": "npm"
-          },
-          "engines": {
-            "dsh": "^0.2.2"
-          }
-        }
-      ]
-    },
-    {
-      "name": "dsh-tuning-ui",
-      "title": {
-        "en": "Injection Filter UI",
-        "zh": "注入筛选界面"
-      },
-      "description": {
-        "en": "The settings page for dsh-preset-tuning: pick a preset, see every tool grouped by the plugin that provides it, split MCP servers from built-in tools, hide skills per preset, and drag the groups into the order you want.",
-        "zh": "dsh-preset-tuning 的设置页面：选择 preset，按提供它的插件分组查看工具，把 MCP 服务器与内置工具分开，逐个隐藏技能，并把分组拖成你想要的顺序。"
-      },
-      "author": "Wizard_Aox",
-      "metadata": {
-        "category": "tuning",
-        "keywords": [
+          "tools-restrict",
           "settings",
-          "ui",
-          "preset",
-          "tools",
-          "skills"
+          "ui"
         ],
         "labels": [
-          "web-ui",
           "tools",
-          "skills"
+          "skills",
+          "web-ui"
         ],
         "sortKeys": {}
       },
       "versions": [
         {
-          "version": "0.3.4",
+          "version": "0.3.0",
           "publishTimestamp": 1794096000,
           "source": {
             "type": "npm"

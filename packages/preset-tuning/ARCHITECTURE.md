@@ -1,33 +1,31 @@
-# dsh-preset-tuning / tuning-registry / dsh-tuning-ui
+# dsh-preset-tuning（一个包，三个面）
 
 按 preset 裁剪「模型在这个会话里能看到什么」：**工具过滤** + **提示词注入**，并带一个网页配置界面。
 
-三件套：
+```
+Preset  平面  preset.js     订阅规则 → 施加工具掩码 + 技能影子 + 提示词段落
+Profile 平面  index.js      Host 服务：规则、工具清单、基线、排序；开 POST /api/tuning
+浏览器  半侧  client.js     设置 → 插件 → 注入筛选（挂在同一行上）
+```
 
-```
-Profile 平面  tuning-registry.js     Host 服务：持有规则、工具清单、基线；watch 规则文件
-Preset  平面  dsh-preset-tuning.js   订阅规则 → 施加工具掩码 + 注册提示词段落
-Profile 平面  dsh-tuning-ui（组合包） 配置界面：设置 → 插件 → 工具调优
-                                     Host 半侧开 /api/tuning，客户端半侧渲染页面
-```
+2026-11-28 之前这是两个包（Host 服务一个、界面一个，插件页两张卡）。
+合并的关键约束：`dsh-client-modules` 只把浏览器半侧挂在「说明符恰为裸包名」的
+Loader 行上，所以那一行的 `name` 必须是 `dsh-preset-tuning`——合并后它同时是
+Host 入口和客户端挂靠点。
 
 ## 文件位置
 
-| 文件 | 作用 |
+| 位置 | 作用 |
 |---|---|
-| `$DSH_HOME/plugins/tuning-registry.js` | Host 服务（profile 平面） |
-| `$DSH_HOME/plugins/dsh-preset-tuning.js` | 预设插件（读规则、施加掩码） |
-| `$DSH_HOME/preset-tuning.json` | **规则**，按 preset key 分组 |
-| `$DSH_HOME/preset-tuning.owners.json` | **归属表**，工具名 → 插件行（可手工扩展） |
-| `$DSH_HOME/preset-tuning.state.json` | **基线快照**，每份清单上次的样子 |
-| `$DSH_HOME/cordis.patch.yml` | 两处声明：profile 平面的 registry 行 + preset 里的 tuning 行 |
-| `<工作区>/packages/dsh-tuning-ui/` | 配置界面组合包（link 装进 web profile） |
+| `$DSH_HOME/preset-tuning/rules.json` | **规则**，按 preset key 分组（含 `tools.sources` 三态） |
+| `$DSH_HOME/preset-tuning/owners.json` | **归属表**，工具名 → 来源（可手工扩展） |
+| `$DSH_HOME/preset-tuning/owners.generated.json` | 静态扫描生成的归属映射，可自动补扫 |
+| `$DSH_HOME/preset-tuning/state.json` | **基线快照** + 分组展示顺序 |
+| `$DSH_HOME/cordis.patch.yml` | preset 平面里那一行（`dsh-preset-tuning/preset`） |
+| `profiles/web/package.json` | profile 平面的 bundle 入口 |
 
-这些插件都不放在 `profiles/web/` 下——那个目录由 Cherry Studio 管理，可能被覆盖；也都不装成
-普通 npm 依赖，避免 `pnpm add` 改写 profile 的 `package.json`（依赖丢了就是「预设导入失败 →
-所有会话都建不出来」）。
-
-例外是配置界面：**客户端半侧只能挂在 profile 平面的 Loader 行上**，所以它只能作为组合包安装。
+代码本身通过 `file:` 依赖装进 `profiles/web/node_modules/`，改完源码要跑
+`node tools/sync-plugins.mjs` 把副本刷新过去——运行时读的是副本，不是工作区。
 
 ## Host 服务 API（`tuningRegistry`）
 
@@ -129,8 +127,8 @@ preset 内 plugins 列表里的行            → name: '../../plugins/dsh-prese
 2. 当前会话里让模型重新读一次工具清单（`cordis_inspect_query` → `Tool.listTools`）
 3. 数字应该立刻变，不需要重启
 
-界面侧：`plugin_manager list_plugins` 看 `tuning-ui` 的 `fiberPhase` 是否为 `active`；
-失败时 `diagnostic` 直接给出原因。
+界面侧：`plugin_manager list_plugins` 看 `tuning-registry` 行的 `fiberPhase` 是否为
+`active`；失败时 `diagnostic` 直接给出原因。
 
 ## 组合包更新流程
 

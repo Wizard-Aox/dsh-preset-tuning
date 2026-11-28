@@ -10,8 +10,9 @@
 │  dsh-preset-tuning/preset                                │
 │    订阅规则 → 对每个 agent 施加工具掩码 → 注册技能影子      │
 ├─ profile 平面 ───────────────────────────────────────────┤
-│  dsh-preset-tuning        规则 / 清单 / 基线 / 排序的来源  │
-│  dsh-tuning-ui            「注入筛选」页面                 │
+│  dsh-preset-tuning                                        │
+│    Host：规则 / 清单 / 基线 / 排序 + POST /api/tuning      │
+│    Client：「注入筛选」页面（挂在同一行上）                 │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -20,31 +21,29 @@
 ```
 dsh-preset-tuning/
 ├─ packages/
-│   ├─ preset-tuning/          preset 平面插件 + profile 平面服务
-│   │   ├─ preset.js           工具掩码、技能影子、提示词段
-│   │   ├─ index.js            Host 服务：规则 / 清单 / 基线 / 排序，POST /api/tuning
-│   │   ├─ owners-scan.js      静态扫描安装目录，推导「工具 → 归属组」
-│   │   └─ ARCHITECTURE.md     内部设计细则
-│   └─ tuning-ui/              Web 界面
-│       ├─ index.js            随服务注册的端点入口
-│       ├─ client.js           设置 → 插件 → 注入筛选
-│       └─ cordis.patch.yml
+│   └─ preset-tuning/          一个包，三个面
+│       ├─ preset.js           preset 平面的工具掩码、技能影子、提示词段
+│       ├─ index.js            profile 平面：Host 服务 + POST /api/tuning
+│       ├─ client.js           浏览器半侧：设置 → 插件 → 注入筛选
+│       ├─ owners.js           归属逻辑（界面分组与运行期掩码共用）
+│       ├─ owners-scan.js      静态扫描安装目录，推导「工具 → 归属组」
+│       └─ ARCHITECTURE.md     内部设计细则
 └─ tools/gen-owners.mjs        离线重建归属表
 ```
 
 ## 安装
 
-**第一步：装上两个包**（profile 平面）
+**第一步：装上包**（profile 平面）
 
 ```bash
-pnpm add file:<本仓库>/packages/preset-tuning file:<本仓库>/packages/tuning-ui
+pnpm add file:<本仓库>/packages/preset-tuning
 ```
 
-两个包都声明了 `dsh.bundle.patch`，profile 会据此把它们挂成 Loader 行：
+包里声明了 `dsh.bundle.patch`，profile 会据此挂一行；同一行的 `name` 恰好是裸包名，
+浏览器半侧（`dsh.client`）也挂在它上面，所以插件页只有一张卡。
 
 ```
-tuning-registry   → dsh-preset-tuning（Host 服务 + 端点）
-tuning-ui         → dsh-tuning-ui（页面）
+tuning-registry   → dsh-preset-tuning（Host 服务 + 端点 + 页面）
 ```
 
 **第二步：在目标 preset 里加一行**（preset 平面）
@@ -173,11 +172,11 @@ config.toolName ?? "x" / z.string().default("x")      ⑤ 配置默认值
 node tools/gen-owners.mjs [<node_modules 根>]
 ```
 
-改客户端 `client.js` 后：升 `packages/tuning-ui/package.json` 的版本号 →
-在插件页禁用/启用 `tuning-ui` → 刷新页面。
+改客户端 `client.js` 后：升 `packages/preset-tuning/package.json` 的版本号 →
+在插件页禁用/启用 `dsh-preset-tuning` → 刷新页面。
 
-改 Host 侧代码（`index.js` / `preset.js` / `owners-scan.js` 等）：**必须重启 DSH**，
-禁用/启用不够（ESM 模块缓存）。
+改 Host 侧代码（`index.js` / `preset.js` / `owners.js` / `owners-scan.js` 等）：
+**必须重启 DSH**，禁用/启用不够（ESM 模块缓存）。
 
 ## 发布到插件市场
 
@@ -185,9 +184,8 @@ node tools/gen-owners.mjs [<node_modules 根>]
 `@deepseek-ai/dsh-plugin-market-index` 定义。发布顺序：
 
 ```bash
-# 1. 两个包分别发到 npm
+# 1. 发到 npm
 pnpm --dir packages/preset-tuning publish
-pnpm --dir packages/tuning-ui publish
 
 # 2. 把 index.json 里的 version / publishTimestamp 改成实际值
 #    publishTimestamp 是 Unix 秒，不是毫秒
@@ -204,5 +202,5 @@ pnpm --dir packages/tuning-ui publish
 node --input-type=module -e "import {readFileSync} from 'node:fs'; import {parseMarketIndex} from '@deepseek-ai/dsh-plugin-market-index'; console.log(parseMarketIndex(JSON.parse(readFileSync('market/index.json','utf8')), 'https://x/index.json').plugins.length)"
 ```
 
-注意：索引里两个包版本独立（`dsh-preset-tuning` 0.1.0 / `dsh-tuning-ui` 0.3.4）。
-它们必须配套使用——`dsh-tuning-ui` 依赖 `dsh-preset-tuning` 的服务与端点。
+注意：索引里只有一个包（`dsh-preset-tuning`），Host 服务、端点、页面都在里面。
+以前拆成 `dsh-preset-tuning` + `dsh-tuning-ui` 两个包，合并后版本号统一，不再需要配套使用。

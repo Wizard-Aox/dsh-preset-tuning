@@ -1,4 +1,8 @@
-# Profile 平面只挂 Host 服务：规则 / 清单 / 基线 / 排序，外加 POST /api/tuning。
+# Profile 平面只挂一行：Host 服务（规则 / 清单 / 基线 / 排序）＋ 配置界面的
+# POST /api/tuning 端点；浏览器半侧由 package.json 的 dsh.client 挂到同一行上。
+#
+# 行名必须是【裸包名】——dsh-client-modules 只把浏览器半侧挂在
+# 「说明符恰为裸包名」的 Loader 行上。所以这一行同时是 Host 入口和客户端挂靠点。
 #
 # preset 平面的那半侧（工具掩码 + 技能影子）不在这个 patch 里——它必须挂在
 # 具体的 agent preset 内部，由用户在自己的 preset 的 plugins 列表里单独加：

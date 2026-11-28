@@ -1,7 +1,8 @@
 /**
- * dsh-tuning-ui —— 客户端半侧
+ * dsh-preset-tuning —— 客户端半侧
  *
- * 一个「设置 → 插件 → 工具调优」页：选 preset，按归属分组展开，逐个工具开关。
+ * 一个「设置 → 插件 → 工具调优」页：选 preset，按归属分组展开，逐个工具开关，
+ * 每个来源还能整组三态切换（常规 / 全部启用 / 全部禁用）。
  *
  * 数据通道：Host 半侧开了 POST /api/tuning，这里用原生 fetch 调用，
  * 请求 { endpoint, payload }，响应 { ok, value } | { ok, error }。
@@ -15,7 +16,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: 'dsh-tuning-ui',
+  id: 'dsh-preset-tuning',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -42,9 +43,45 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 某个来源当前的三态：'inherit'（常规，缺省）| 'on'（全部启用）| 'off'（全部禁用）。
+     * 存储形状是 tools.sources[<来源 id>] = 'on' | 'off'；没有这一条就是常规。
+     */
+    function sourceStateOf(tools, sourceId) {
+      const value = tools?.sources?.[sourceId]
+      return value === 'on' || value === 'off' ? value : 'inherit'
+    }
+
+    /** 工具最终是否对模型隐藏：来源级三态优先于逐个工具规则。 */
+    function effectiveHidden(toolName, tools, sourceId) {
+      const state = sourceStateOf(tools, sourceId)
+      if (state === 'off') return true
+      if (state === 'on') return false
+      return isHidden(toolName, tools)
+    }
+
+    /** 三态的循环顺序：常规 → 启用 → 禁用 → 常规。 */
+    const NEXT_SOURCE_STATE = { inherit: 'on', on: 'off', off: 'inherit' }
+
+    /**
+     * 点一下来源开关，得到新的 rules。
+     * 只改 tools.sources 这一项，deny/allow/except 原样保留——
+     * 这正是「常规状态记忆逐个工具的选择，不受另外两个状态影响」的落点。
+     */
+    function withSourceCycled(rules, sourceId) {
+      const base = rules ?? {}
+      const tools = { deny: [], allow: [], except: [], ...(base.tools ?? {}) }
+      const sources = { ...(tools.sources ?? {}) }
+      const next = NEXT_SOURCE_STATE[sourceStateOf(tools, sourceId)]
+      if (next === 'inherit') delete sources[sourceId]
+      else sources[sourceId] = next
+      return { ...base, tools: { ...tools, sources } }
+    }
+
+    /**
      * 依据一次勾选算出新 rules。
      * 显示：被 glob 挡住 → 加进 except；只被精确名挡住 → 删掉那一条。
      * 隐藏：加一条精确名 deny，并从 except 摘掉。
+     * 来源级三态（sources）原样带过：勾选只改逐个工具的记忆，不动整组开关。
      */
     function withToolToggled(rules, toolName, visible) {
       const base = rules ?? {}
@@ -55,6 +92,7 @@ window.__ModuleLoader__.load({
         except: (tools.except ?? []).filter((pattern) => pattern !== toolName),
         dryRun: tools.dryRun === true,
       }
+      if (tools.sources !== undefined) next.sources = tools.sources
       if (visible) {
         if (matchesAny(tools.deny, toolName)) next.except.push(toolName)
       } else if (!next.deny.includes(toolName)) {
@@ -176,6 +214,33 @@ window.__ModuleLoader__.load({
         fontSize: 13,
         lineHeight: 1,
       },
+      // 来源级三态开关：画成一个 16px 的方框，点一下循环。
+      sourceBox: {
+        width: 16,
+        height: 16,
+        flex: '0 0 auto',
+        boxSizing: 'border-box',
+        border: `1px solid ${T.border2}`,
+        borderRadius: 3,
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        cursor: 'pointer',
+        fontSize: 11,
+        lineHeight: 1,
+        marginRight: 8,
+        userSelect: 'none',
+      },
+      // 常规：框里一个白色小方块，表示「交给逐个工具的记忆」。
+      sourceInheritDot: {
+        width: 7,
+        height: 7,
+        borderRadius: 1,
+        background: T.label,
+      },
+      sourceOn: { borderColor: T.brand, color: T.brand, fontWeight: 700 },
+      sourceOff: { borderColor: T.border2, background: T.bg2 },
+      rowDimmed: { opacity: 0.45 },
     }
 
     /**
@@ -270,6 +335,22 @@ window.__ModuleLoader__.load({
       const onToggle = async (toolName, visible) => {
         if (state === null) return
         const nextRules = withToolToggled(state.rules, toolName, visible)
+        setState({ ...state, rules: nextRules })
+        try {
+          const value = await call('setRules', { key, rules: nextRules })
+          setState((prev) => ({ ...prev, rules: value.rules }))
+          setNote(value.persisted ? null : '规则已生效，但写盘失败（重启后会回退）')
+        } catch (error) {
+          setNote(`保存失败：${String(error.message ?? error)}`)
+        }
+      }
+
+      /** 循环切换某个来源的三态：常规 → 全部启用 → 全部禁用 → 常规。 */
+      const onCycleSource = async (sourceId, event) => {
+        if (state === null) return
+        event.preventDefault()
+        event.stopPropagation()
+        const nextRules = withSourceCycled(state.rules, sourceId)
         setState({ ...state, rules: nextRules })
         try {
           const value = await call('setRules', { key, rules: nextRules })
@@ -546,8 +627,14 @@ window.__ModuleLoader__.load({
             )
           : null,
 
-        (view === 'tools' ? visibleToolGroups : []).map((group) =>
-          h('details', {
+        (view === 'tools' ? visibleToolGroups : []).map((group) => {
+          // 来源级三态：'off' 整组压掉、'on' 整组放出、缺省按逐个工具的记忆算。
+          const srcState = sourceStateOf(toolsRules, group.id)
+          const locked = srcState !== 'inherit'
+          const shown = group.tools.filter(
+            (tool) => !effectiveHidden(tool.name, toolsRules, group.id),
+          ).length
+          return h('details', {
             key: group.id,
             style:
               dragId !== null && dragId !== group.id
@@ -564,23 +651,47 @@ window.__ModuleLoader__.load({
             h('summary', { style: S.summary },
               h('span', gripProps(scope === 'mcp' ? 'mcp' : 'core', visibleToolGroups, group.id), '⠿'),
               h('span', { style: S.caret }, openIds.has(group.id) ? '▾' : '▸'),
-              `${group.label}　${group.tools.filter((tool) => !isHidden(tool.name, toolsRules)).length}/${group.tools.length}`,
+              // 三态方框：常规=框内白方块，启用=打勾，禁用=空框。
+              h('span', {
+                title:
+                  srcState === 'inherit'
+                    ? '常规：按下面的逐个工具选择'
+                    : srcState === 'on'
+                      ? '全部启用：忽略逐个工具选择（点一下变成全部禁用）'
+                      : '全部禁用：忽略逐个工具选择（点一下回到常规）',
+                role: 'button',
+                style: {
+                  ...S.sourceBox,
+                  ...(srcState === 'on' ? S.sourceOn : {}),
+                  ...(srcState === 'off' ? S.sourceOff : {}),
+                },
+                onClick: (event) => onCycleSource(group.id, event),
+              },
+                srcState === 'on' ? '✓' : srcState === 'off' ? '' : h('span', { style: S.sourceInheritDot }),
+              ),
+              `${group.label}　${shown}/${group.tools.length}`,
             ),
             group.description ? h('div', { style: S.groupSub }, group.description) : null,
             group.tools.map((tool) =>
-              h('label', { key: tool.name, style: S.row },
+              h('label', {
+                key: tool.name,
+                style: locked ? { ...S.row, ...S.rowDimmed } : S.row,
+                title: locked ? '受来源级开关控制，切回常规后可单独调整' : undefined,
+              },
                 h('input', {
                   type: 'checkbox',
                   style: S.checkbox,
+                  // 勾选状态显示的是「逐个工具的记忆」，整组开关期间不禁用但不可改。
                   checked: !isHidden(tool.name, toolsRules),
+                  disabled: locked,
                   onChange: (event) => onToggle(tool.name, event.target.checked),
                 }),
                 h('span', { style: S.code }, tool.name),
                 tool.added ? h('span', { style: S.badgeNew }, '新增') : null,
               ),
             ),
-          ),
-        ),
+          )
+        }),
       )
     }
 

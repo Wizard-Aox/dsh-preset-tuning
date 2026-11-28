@@ -43,6 +43,8 @@
  *   - 全部逻辑包在 try/catch 里，任何异常降级为日志，绝不外抛
  */
 
+import { buildExact, classify, loadOwners } from './owners.js'
+
 /** Loader 诊断里显示的插件名。 */
 const name = 'dsh-preset-tuning'
 
@@ -89,9 +91,9 @@ function globToRegExp(pattern) {
 
 /**
  * 归一化「工具规则」这一小段配置。
- * @param {unknown} raw - `{ deny, allow, dryRun }` 的原始形状。
+ * @param {unknown} raw - `{ deny, allow, except, sources, dryRun }` 的原始形状。
  * @param {string} label - 报错时用的字段前缀。
- * @returns {{deny: string[], allow: string[], dryRun: boolean}} 归一化结果。
+ * @returns {{deny: string[], allow: string[], except: string[], sources: Record<string, 'on'|'off'>, dryRun: boolean}}
  */
 function normalizeTools(raw, label) {
   const value = raw ?? {}
@@ -104,9 +106,34 @@ function normalizeTools(raw, label) {
     // 例外：即使被 deny 匹配到也保留。让界面能表达「整组关掉，但留这两个」，
     // 而不必把整组的 glob 拆散成一个个精确名字。
     except: asStringArray(value.except, `${label}.except`),
+    // 来源级三态：{ <来源 id>: 'on' | 'off' }。缺省 = 常规，按逐个工具算。
+    // 'off' 把该来源全部工具压掉，'on' 把它们全部放出来——两者都不改动
+    // deny/allow/except，所以切回常规时逐个工具的记忆原样还在。
+    sources: normalizeSources(value.sources, `${label}.sources`),
     // 试运行：只算账不落刀，用来验证规则匹配是否符合预期。
     dryRun: value.dryRun === true,
   }
+}
+
+/**
+ * 归一化来源级三态。只接受 'on' / 'off'，其它值（含 'inherit'）一律丢弃，
+ * 因为「没有这一条」就是常规状态——不必显式写出来。
+ * @param {unknown} raw - 原始形状。
+ * @param {string} label - 报错时用的字段前缀。
+ * @returns {Record<string, 'on'|'off'>}
+ */
+function normalizeSources(raw, label) {
+  if (raw === undefined || raw === null) return {}
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new TypeError(`dsh-preset-tuning: ${label} 必须是对象`)
+  }
+  const out = {}
+  for (const [sourceId, state] of Object.entries(raw)) {
+    if (state !== 'on' && state !== 'off') continue
+    const id = String(sourceId).trim()
+    if (id.length > 0) out[id] = state
+  }
+  return out
 }
 
 /**
@@ -213,8 +240,7 @@ function knownToolNames(tools, agent) {
  * 把一组 glob 规则编译成匹配器。
  * @param {object} rules - 归一化后的工具规则。
  * @returns {{deny: RegExp[], allow: RegExp[]}} 编译结果。
- */
-function compileRules(rules) {
+ */function compileRules(rules) {
   return {
     deny: rules.deny.map(globToRegExp),
     allow: rules.allow.map(globToRegExp),
@@ -456,6 +482,30 @@ function apply(ctx, rawConfig) {
           for (const toolName of [...deny]) if (regExp.test(toolName)) deny.delete(toolName)
         }
       }
+
+      // 来源级三态：整组压掉 / 整组放出，作用在 except 之后、组装 filter 之前。
+      // 它不读也不改 deny/allow/except，所以切回常规时逐个工具的记忆原样还在。
+      const sourceStates = rules.sources ?? {}
+      if (Object.keys(sourceStates).length > 0) {
+        try {
+          const owners = loadOwners()
+          const exact = buildExact(owners)
+          for (const toolName of known) {
+            const state = sourceStates[classify(toolName, owners, exact).id]
+            if (state === 'off') {
+              deny.add(toolName)
+            } else if (state === 'on') {
+              deny.delete(toolName)
+              // 配了 allow 时，'on' 也要把名字放进保留集，否则仍会被 allow 漏掉。
+              if (matchers.allow.length > 0) keep.add(toolName)
+            }
+          }
+        } catch (error) {
+          // 归属表读不到就只按逐个工具算，不能让整组开关把会话搞挂。
+          ctx.logger.warn(`dsh-preset-tuning: 来源级开关应用失败，已忽略：${String(error)}`)
+        }
+      }
+
       if (deny.size > 0) filter.deny = [...deny]
       if (matchers.allow.length > 0) {
         if (keep.size === 0) {

@@ -30,12 +30,23 @@ import { mkdirSync, readFileSync, writeFileSync, renameSync, watch } from 'node:
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { defaultRoots, scanOwners } from './owners-scan.js'
+// 归属逻辑与 preset.js 共用一份：配置界面按它分组，运行期按它做「来源级三态」。
+import { UNCLASSIFIED, buildExact, classify, loadOwners } from './owners.js'
 
 /** 自动补扫的最小间隔，避免每次打开页面都全盘扫描。 */
 const SCAN_COOLDOWN_MS = 60_000
 
 /** Loader 诊断里显示的插件名。 */
 const name = 'tuning-registry'
+
+/**
+ * 依赖的服务。
+ *
+ * connection 是给配置界面的 HTTP 端点用的（合并 dsh-tuning-ui 之后才需要）。
+ * 注意不要在这里列 tuningRegistry——那是本插件自己 provide 的，列进来就成了自依赖。
+ * 端点那边直接用本地 service 变量。
+ */
+const inject = ['connection']
 
 /** 默认文件位置：本插件在 $DSH_HOME/plugins/ 下，上一级就是 $DSH_HOME。 */
 /**
@@ -58,9 +69,6 @@ const OWNERS_FILE = join(DATA_DIR, 'owners.json')
 /** 静态扫描生成的「工具 → 组」映射，由 tools/gen-owners.mjs 或自动补扫产出。 */
 const GENERATED_FILE = join(DATA_DIR, 'owners.generated.json')
 const STATE_FILE = join(DATA_DIR, 'state.json')
-
-/** 归属表里没有登记的工具归到这里。 */
-const UNCLASSIFIED = { id: 'unclassified', label: '未归类', description: '归属表里没有登记，仍可配置' }
 
 /**
  * 把 glob 模式编译成正则。只支持 `*` 和 `?`，与预设插件里的实现保持一致。
@@ -161,44 +169,6 @@ function apply(ctx, rawConfig) {
     }
   }
 
-  /**
-   * 读归属表 + 生成表。每次现读，改完立刻生效，不需要重启。
-   *
-   * 归属的优先级：
-   *   ① 手写表里显式列出的工具（覆盖，用来处理特殊情况）
-   *   ② 生成表精确命中（静态扫描得出的 工具 → 包）
-   *   ③ 生成表前缀兜底（`subagent_fork` 归到 `subagent` 所在的包）
-   *   ④ 都落空 → 未归类
-   */
-  function loadOwners() {
-    const ownersRead = readJson(OWNERS_FILE)
-    const owners =
-      ownersRead.error === undefined && ownersRead.value !== null && typeof ownersRead.value === 'object'
-        ? ownersRead.value
-        : {}
-    const generatedRead = readJson(GENERATED_FILE)
-    const generatedTools =
-      generatedRead.error === undefined && generatedRead.value?.tools !== null && typeof generatedRead.value?.tools === 'object'
-        ? generatedRead.value.tools
-        : {}
-    return {
-      groups: Array.isArray(owners.groups) ? owners.groups : [],
-      mcp: owners.mcp,
-      generated: generatedTools,
-    }
-  }
-
-  /** 手写覆盖表：工具名 → 组。 */
-  function buildExact(owners) {
-    const exact = new Map()
-    for (const group of owners.groups) {
-      for (const toolName of group.tools ?? []) {
-        exact.set(toolName, { id: group.id, label: group.label, description: group.description ?? '' })
-      }
-    }
-    return exact
-  }
-
   /** 补扫冷却，避免每次打开页面都全盘扫一遍。 */
   let lastScanAt = 0
   let scanning = false
@@ -241,52 +211,6 @@ function apply(ctx, rawConfig) {
   function loadState() {
     const { value } = readJson(STATE_FILE)
     return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {}
-  }
-
-  /**
-   * 把一个工具名归到某个组。
-   * @param {string} toolName - 工具名。
-   * @param {object} owners - 归属表。
-   * @param {Map<string, object>} exact - 工具名 → 组。
-   * @returns {{id: string, label: string, description: string}}
-   */
-  function classify(toolName, owners, exact) {
-    const prefix = owners.mcp?.namePrefix ?? 'mcp__'
-    if (typeof prefix === 'string' && toolName.startsWith(prefix)) {
-      const rest = toolName.slice(prefix.length)
-      const cut = rest.indexOf('__')
-      const server = cut > 0 ? rest.slice(0, cut) : rest
-      // server 来自工具名的 mcp__<serverName>__<rawName>，由 mcp-client 保证，
-      // 每次现采都重新推导，所以 MCP 增删服务器会自动反映。
-      return {
-        id: `mcp:${server}`,
-        label: server,
-        description: '由该 MCP 服务器提供的工具',
-      }
-    }
-
-    // ① 手写表覆盖
-    const group = exact.get(toolName)
-    if (group !== undefined) return group
-
-    // ② 生成表精确命中；组名就是组 id
-    const generated = owners.generated ?? {}
-    if (typeof generated[toolName] === 'string') {
-      return { id: generated[toolName], label: generated[toolName], description: '' }
-    }
-
-    // ③ 前缀兜底：`subagent_fork` → 以 `subagent` 所在组为准（取最长的匹配前缀）
-    let best
-    for (const [known, groupId] of Object.entries(generated)) {
-      if (!toolName.startsWith(`${known}_`)) continue
-      if (best === undefined || known.length > best.length) best = known
-    }
-    if (best !== undefined) {
-      const groupId = generated[best]
-      return { id: groupId, label: groupId, description: '' }
-    }
-
-    return UNCLASSIFIED
   }
 
   reload()
@@ -574,6 +498,127 @@ function apply(ctx, rawConfig) {
   ctx.logger.info(
     `tuning-registry: 服务已提供（规则 ${rulesFile}，归属 ${OWNERS_FILE}，基线 ${STATE_FILE}）`,
   )
+
+  // ── 配置界面的 HTTP 端点 ──────────────────────────────────────────────────
+  // 客户端半侧（client.js）需要读服务、写规则、改基线。浏览器摸不到 Host 服务，
+  // 所以在这里开一个 fetch 路由把它们接起来。
+  //
+  // 为什么不用 connection.rpc.handle()：它内部是
+  // `owner.effect(() => owner.webServer.register(route))`，而 Loader 行的依赖取自
+  // 行选项 entry.options.inject（不是模块导出的 inject）。我们的行拿不到 webServer，
+  // 会抛 `cannot get property "webServer" without inject`——试过两次。
+  //
+  // 而 connection.fetch.register() 只操作服务内部的 fetchRoutes 表，不碰 webServer。
+  // 代价是客户端用原生 fetch 而不是 rpc.call，但对一个自用面板完全够。
+  //
+  // 注意：端点直接用上面这个 service 变量，不走 ctx.tuningRegistry——
+  // 自己提供的服务不在自己的 inject 里，取不到。
+  ctx.effect(
+    () =>
+      ctx.connection.fetch.register({
+        path: TUNING_PATH,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          let body
+          try {
+            body = await request.json()
+          } catch {
+            return tuningRespond(failEnvelope('tuning/bad-request', '请求体必须是 JSON'))
+          }
+          try {
+            return tuningRespond(await dispatchTuning(service, body?.endpoint, body?.payload ?? {}))
+          } catch (error) {
+            return tuningRespond(failEnvelope('tuning/failed', String(error)))
+          }
+        },
+      }),
+    'dsh-preset-tuning.fetch()',
+  )
+
+  ctx.logger.info(`dsh-preset-tuning: 端点 ${TUNING_PATH} 已就绪（keys / state / setRules / acknowledge / setBaseline / setOrder）`)
 }
 
-export { apply, name, globToRegExp }
+/** 配置界面用的路由路径。`/api` 被 Gateway 占作拦截器，但精确 fetch 路由先匹配。 */
+const TUNING_PATH = '/api/tuning'
+
+/** 统一的失败信封。 */
+function failEnvelope(code, message) {
+  return { ok: false, error: { code, message, details: {} } }
+}
+
+/** 把业务结果包成 HTTP 响应。 */
+function tuningRespond(body) {
+  return new Response(JSON.stringify(body), {
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  })
+}
+
+/** 校验并取出请求里的 key。 */
+function requireKey(payload) {
+  const key = payload?.key
+  if (typeof key !== 'string' || key.length === 0) return undefined
+  return key
+}
+
+/**
+ * 分发一个业务端点。原来在 dsh-tuning-ui 里，合并后直接调本地 service。
+ * @param {object} registry - 上面 provide 出去的那个 service 对象。
+ * @param {string} endpoint - 端点名。
+ * @param {object} payload - 请求参数。
+ */
+async function dispatchTuning(registry, endpoint, payload) {
+  switch (endpoint) {
+    case 'keys':
+      return { ok: true, value: { keys: registry.keys() } }
+
+    case 'state': {
+      const key = requireKey(payload)
+      if (key === undefined) return failEnvelope('tuning/bad-request', 'key 必须是非空字符串')
+      return {
+        ok: true,
+        value: {
+          key,
+          rules: registry.getRules(key) ?? null,
+          // 现采：每次进页面都重新读取工具与技能，并与基线重新对比
+          report: await registry.listPresetTools(key),
+        },
+      }
+    }
+
+    case 'setRules': {
+      const key = requireKey(payload)
+      if (key === undefined) return failEnvelope('tuning/bad-request', 'key 必须是非空字符串')
+      const rules = payload?.rules
+      if (rules === null || typeof rules !== 'object' || Array.isArray(rules)) {
+        return failEnvelope('tuning/bad-request', 'rules 必须是对象')
+      }
+      const { persisted } = registry.setRules(key, rules)
+      return { ok: true, value: { persisted, rules: registry.getRules(key) ?? null } }
+    }
+
+    case 'acknowledge': {
+      const key = requireKey(payload)
+      if (key === undefined) return failEnvelope('tuning/bad-request', 'key 必须是非空字符串')
+      return { ok: true, value: await registry.acknowledge(key) }
+    }
+
+    case 'setBaseline': {
+      const key = requireKey(payload)
+      if (key === undefined) return failEnvelope('tuning/bad-request', 'key 必须是非空字符串')
+      return { ok: true, value: registry.setBaseline(key, payload?.names ?? []) }
+    }
+
+    // 保存某一分段的展示顺序（纯 UI 偏好）
+    case 'setOrder': {
+      const key = requireKey(payload)
+      if (key === undefined) return failEnvelope('tuning/bad-request', 'key 必须是非空字符串')
+      return { ok: true, value: registry.setOrder(key, payload?.scope, payload?.ids ?? []) }
+    }
+
+    default:
+      return failEnvelope('tuning/unknown-endpoint', `未知端点：${endpoint}`)
+  }
+}
+
+export { apply, inject, name, globToRegExp }
