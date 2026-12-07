@@ -1,9 +1,27 @@
 {
   "name": "dsh-preset-tuning",
   "version": "0.4.0",
-  "description": "按 preset 过滤工具、隐藏技能，并提供 Web 配置界面",
+  "description": "按 preset 过滤工具、隐藏技能，并提供 Web 配置界面与让 Agent 自查自管工具的能力",
   "type": "module",
   "license": "MIT",
+  "author": "Wizard_Aox",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Wizard-Aox/dsh-preset-tuning.git",
+    "directory": "packages/preset-tuning"
+  },
+  "homepage": "https://github.com/Wizard-Aox/dsh-preset-tuning#readme",
+  "bugs": {
+    "url": "https://github.com/Wizard-Aox/dsh-preset-tuning/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "preset",
+    "tools",
+    "prompt"
+  ],
   "exports": {
     ".": "./index.js",
     "./preset": "./preset.js",
@@ -19,6 +37,7 @@
     "owners-scan.js",
     "client.js",
     "cordis.patch.yml",
+    "README.md",
     "ARCHITECTURE.md",
     "LICENSE"
   ],
