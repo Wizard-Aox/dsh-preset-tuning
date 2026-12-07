@@ -186,6 +186,9 @@ window.__ModuleLoader__.load({
       code: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 },
       badgeNew: { fontSize: 11, color: T.success },
       badgeGone: { fontSize: 11, color: T.error },
+      // Agent 自己开的工具（不在「手动认可」基线里）。用品牌色而不是警示色：
+      // 它不是错误，只是一件人该看一眼才知道的事。
+      badgeAgent: { fontSize: 11, color: T.brand },
       dim: { fontSize: 12, color: T.label2 },
       seg: { display: 'flex', gap: 6, flexWrap: 'wrap' },
       segBtn: {
@@ -340,6 +343,14 @@ window.__ModuleLoader__.load({
           const value = await call('setRules', { key, rules: nextRules })
           setState((prev) => ({ ...prev, rules: value.rules }))
           setNote(value.persisted ? null : '规则已生效，但写盘失败（重启后会回退）')
+          // 手动开关顺带更新「手动认可」基线：开 = 认可，关 = 撤销认可。
+          // 这是界面和 Agent 的分水岭——tools_set 只改规则、永远不碰基线，
+          // 所以它开的工具会一直挂着「Agent 开」，直到人在这里点一次。
+          try {
+            await call('approve', { key, tool: toolName, approved: visible })
+          } catch {
+            // 基线没更新不该让主流程报错：规则已经存下了，下次点一次就补上。
+          }
         } catch (error) {
           setNote(`保存失败：${String(error.message ?? error)}`)
         }
@@ -688,6 +699,8 @@ window.__ModuleLoader__.load({
                 }),
                 h('span', { style: S.code }, tool.name),
                 tool.added ? h('span', { style: S.badgeNew }, '新增') : null,
+                // 开着、但没被手动认可过 → Agent 自己开的。点一下勾选框即可认可。
+                tool.unapproved ? h('span', { style: S.badgeAgent }, 'Agent 开') : null,
               ),
             ),
           )

@@ -43,7 +43,31 @@
  *   - 全部逻辑包在 try/catch 里，任何异常降级为日志，绝不外抛
  */
 
-import { buildExact, classify, loadOwners } from './owners.js'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+
+import { UNCLASSIFIED, buildExact, classify, loadOwners } from './owners.js'
+
+/**
+ * 从 DSH 安装位置解析 `@deepseek-ai/dsh-tools`，取出 `defineTool`。
+ *
+ * 为什么不能直接 import：本插件装在 profile 的 node_modules 里，而
+ * `@deepseek-ai/dsh-tools` 只存在于 dsh 自己的嵌套依赖中，profile 那一层看不到。
+ * 用 dsh 的入口文件（`process.argv[1]`）作解析基准才找得到——和 memory-prompt
+ * 取 `@deepseek-ai/dsh-llm` 是同一个手法。
+ *
+ * @returns {Promise<Function | undefined>} defineTool，解析不到时为 undefined。
+ */
+async function loadDefineTool() {
+  try {
+    const anchor = typeof process.argv[1] === 'string' ? process.argv[1] : import.meta.url
+    const resolved = createRequire(anchor).resolve('@deepseek-ai/dsh-tools')
+    const mod = await import(pathToFileURL(resolved).href)
+    return typeof mod.defineTool === 'function' ? mod.defineTool : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** Loader 诊断里显示的插件名。 */
 const name = 'dsh-preset-tuning'
@@ -53,6 +77,14 @@ const inject = ['systemPrompt', 'tools']
 
 /** 段落默认顺序。第一方段落：identity −1000、persona 0、后缀 10200。 */
 const DEFAULT_SECTION_ORDER = 700
+
+/**
+ * 工具可用性说明的段落名。
+ *
+ * 这是**自动生成**的段落。组合里如果还手写着同名段落，同层重复名字会让
+ * section 注册直接抛错——所以 home patch 里那段手写文本必须删掉。
+ */
+const NOTICE_SECTION = 'preset-tuning:notice'
 
 /**
  * 把一个值规范成字符串数组。
@@ -272,8 +304,15 @@ function packageFromPath(filePath) {
  * @param {object} ctx - preset 作用域上下文。
  * @param {unknown} rawConfig - Loader 配置。
  */
-function apply(ctx, rawConfig) {
+async function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
+
+  // 管理工具需要 defineTool（在 DSH 的嵌套依赖里）。拿不到就只退化成纯过滤器，
+  // 并明确告警——静默少两个工具比报错更难查。
+  const defineTool = await loadDefineTool()
+  if (defineTool === undefined) {
+    ctx.logger.warn('dsh-preset-tuning: 解析不到 @deepseek-ai/dsh-tools，tools_list / tools_set 未注册')
+  }
 
   // ── 提示词注入 ────────────────────────────────────────────────────────────
   // 注册在 preset 作用域，该 preset 的所有会话都会继承这些段落。
@@ -351,12 +390,472 @@ function apply(ctx, rawConfig) {
    */
   let lastKnownTools = []
   /**
+   * 最近一次算出来的「最终隐藏」集合（遮蔽之后）。
+   *
+   * 和 lastKnownTools 互补：那个答「存在哪些工具」，这个答「其中哪些看不见」。
+   * 两个用途——拼工具可用性说明；让 tools_list 能区分「关着」与「根本不存在」。
+   */
+  let lastHidden = []
+  /** lastHidden 的 Set 形式，查表用。 */
+  let lastHiddenSet = new Set()
+  /**
+   * 最近一次算出来的「实际开着」集合。
+   *
+   * 上报给 Host 服务的基线侧，用来算「非手动启用」——也就是哪些工具是
+   * Agent 自己开的，不是人点开的。
+   */
+  let lastEnabled = []
+  /**
    * 最近一次采集到的技能清单。注册表本身就给出 provider 与 source，
    * 所以技能的归属可以完全自动，不需要手工映射表。
    */
   let lastKnownSkills = []
   /** 最近一个会话的 agent；清单现采时要用它的作用域去读工具与技能。 */
   let lastAgent = null
+
+  /**
+   * tuningRegistry 服务。没配 `config.key`、或服务缺席时为 null。
+   *
+   * 在 apply 顶层就声明、由下面的 `ctx.inject` 赋值，是为了让 `tools_set` 能在
+   * apply 期间就注册好（工具注册必须早于任何 agent 创建），而不是等异步注入
+   * 完成——那会留下一个「会话已经建好但工具还没挂上」的窗口。
+   */
+  let registryService = null
+
+  // ── 工具可用性说明（自动生成）──────────────────────────────────────────────
+  //
+  // 不再手写清单。按「当前实际隐藏了哪些工具、分属哪些来源」生成，规则一变
+  // 文本跟着变，所以不会出现「说关了日历、其实早就开了」这种假话。
+  //
+  // 隐藏数为 0 时返回空串——DSH 会把空段落丢掉，整段自动消失。
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: NOTICE_SECTION,
+        order: DEFAULT_SECTION_ORDER,
+        text: (assembly) => noticeText(assembly?.agent),
+        interpolate: false,
+      }),
+    'dsh-preset-tuning.notice()',
+  )
+
+  /**
+   * 生成工具可用性说明。
+   *
+   * 粒度是「来源整组 + 计数」，不逐个列名字——几十行工具名单塞进系统提示词
+   * 太贵，需要具体名字时 Agent 自己调 tools_list。
+   *
+   * @param agent - 求值时的 agent；拿不到就退回最后一次算出的全局值。
+   * @returns 说明文本；没有隐藏工具时为空串。
+   */
+  function noticeText(agent) {
+    const entry = agent === undefined || agent === null ? undefined : seen.get(agent)
+    const hidden = entry?.hidden ?? lastHidden
+    if (hidden.length === 0) return ''
+
+    const known = entry?.known ?? lastKnownTools
+    const hiddenSet = new Set(hidden)
+
+    let owners
+    let exact
+    try {
+      owners = loadOwners()
+      exact = buildExact(owners)
+    } catch {
+      // 归属表读不到不该让整段消失，退化成不分组的一句话。
+      owners = { groups: [], generated: {} }
+      exact = new Map()
+    }
+
+    // 每个来源的「禁用数 / 总数」。要逐个工具走一遍 known——
+    // 只看 hidden 算不出分母，而没有分母就分不清「整组关了」和「关了俩」。
+    const perSource = new Map()
+    for (const toolName of known) {
+      const group = classify(toolName, owners, exact)
+      const label = String(group.label ?? group.id)
+      let bucket = perSource.get(label)
+      if (bucket === undefined) {
+        bucket = { total: 0, hidden: 0 }
+        perSource.set(label, bucket)
+      }
+      bucket.total += 1
+      if (hiddenSet.has(toolName)) bucket.hidden += 1
+    }
+
+    // 只列被删减过的组。数字是**还开着多少 / 该组总数**——「0/274」一眼
+    // 就知道整组关了，「55/77」一眼知道还留了五十五个。按可用数降序，
+    // 剩得多的在前、全关的沉到最后。
+    const trimmedGroups = [...perSource].filter(([, bucket]) => bucket.hidden > 0)
+    trimmedGroups.sort(
+      (left, right) => right[1].total - right[1].hidden - (left[1].total - left[1].hidden),
+    )
+    const parts = trimmedGroups
+      .map(([label, bucket]) => `${label} ${bucket.total - bucket.hidden}/${bucket.total}`)
+      .join('、')
+
+    // 没列出来的组要**明说**一句「未改动」。
+    // 不写这句，读者分不清是「其余都完整」还是「漏列了」；写了就是断言，
+    // 覆盖所有没出现的组。而且这个数字自动跟着变，不会说谎。
+    // 这一句换来的是省掉二十多个 `(N/N)` —— 那些占总篇幅八成、信息量为零。
+    const untouched = perSource.size - trimmedGroups.length
+    const rest = untouched > 0 ? `；其余 ${untouched} 组未改动` : ''
+
+    const total = known.length
+    const available = total - hidden.length
+
+    // 管理工具自己被关掉时，模型没法自救，得有人说一句。
+    const manageGone = hiddenSet.has('tools_set')
+    const tail = manageGone ? '\n（管理工具已关闭，需要术在「能力调优」页恢复）' : ''
+
+    return `# 工具可用性说明\n\n可用工具（${available}/${total}）\n已删减：${parts}${rest}${tail}`
+  }
+
+  // ── 管理工具 ──────────────────────────────────────────────────────────────
+  //
+  // 注册在 preset 作用域，所以它们和普通工具一样受 restrict 管：术想把 Agent
+  // 的管理权收掉，把名字写进 deny 即可（或者用 sources 整组关掉），不需要另
+  // 一套权限系统。
+  //
+  // 注意 tools_set 改的是 rules.json，**全局**——Agent 一改，别的会话也跟着变。
+  // 这是「永久」语义的必然结果，不是 bug。
+  if (defineTool !== undefined) {
+    registerManagementTools(defineTool)
+  }
+
+  /**
+   * 注册 tools_list / tools_set。
+   * @param defineToolFn - 从 DSH 解析到的 defineTool。
+   */
+  function registerManagementTools(defineToolFn) {
+    /** 当前所有工具名（遮蔽前）与隐藏集合，按 agent 取，取不到用全局值。 */
+    const viewFor = (agent) => {
+      const entry = agent === undefined || agent === null ? undefined : seen.get(agent)
+      return {
+        known: entry?.known ?? lastKnownTools,
+        hidden: new Set(entry?.hidden ?? lastHidden),
+      }
+    }
+
+    /** 归属表；读不到就返回空，调用方按「未归类」处理。 */
+    const ownerIndex = () => {
+      try {
+        const owners = loadOwners()
+        return { owners, exact: buildExact(owners) }
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * 把「来源」参数规范化成 `rules.sources` 里的键。
+     *
+     * `tools_set` 的 source 既接受 id（`"mcp:rea"`）也接受 label（`"rea"`）——
+     * `tools_list` 两个都返回，Agent 看到什么就能直接用哪个，不用记两套名字。
+     *
+     * 但**写进 sources 的键必须是 id**：预设侧查的是 `sources[classify().id]`，
+     * 写成 label 不会报错，只是永远不生效——这类静默失败最难查。
+     *
+     * @param input - 模型给的来源标识。
+     * @param agent - 当前 agent，用来取它的工具清单。
+     * @returns 规范化后的 id；都匹配不上时原样返回（该来源可能还没有任何工具）。
+     */
+    const resolveSourceId = (input, agent) => {
+      const index = ownerIndex()
+      if (index === undefined) return input
+      const { known } = viewFor(agent)
+      for (const toolName of known) {
+        const group = classify(toolName, index.owners, index.exact)
+        if (group.id === input) return group.id
+        if (String(group.label) === input) return group.id
+      }
+      return input
+    }
+
+    ctx.effect(
+      () =>
+        ctx.tools.register(
+          defineToolFn({
+            name: 'tools_list',
+            description:
+              '列出工具及其启停状态，包含当前被隐藏、模型看不到的那些。需要知道自己有哪些能力被关掉时用它；具体到某个工具名后再用 tools_set 打开。',
+            parameters: {
+              filter: {
+                type: 'string',
+                enum: ['all', 'enabled', 'disabled'],
+                description: 'all（默认）列全部；enabled 只列开着的；disabled 只列关着的。',
+              },
+              source: {
+                type: 'string',
+                description: '只列某个来源，例如 "mcp:notion"、包名或 "未归类"。',
+              },
+            },
+            output: {
+              schema: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  total: { type: 'integer', required: true },
+                  enabled: { type: 'integer', required: true },
+                  hidden: { type: 'integer', required: true },
+                  sources: {
+                    type: 'array',
+                    required: true,
+                    items: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        id: { type: 'string', required: true },
+                        label: { type: 'string', required: true },
+                        mode: { type: 'string', required: true },
+                        enabled: { type: 'integer', required: true },
+                        hidden: { type: 'integer', required: true },
+                      },
+                    },
+                  },
+                  tools: {
+                    type: 'array',
+                    required: true,
+                    items: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        name: { type: 'string', required: true },
+                        source: { type: 'string', required: true },
+                        enabled: { type: 'boolean', required: true },
+                        base: { type: 'string', required: true },
+                      },
+                    },
+                  },
+                  manageAvailable: { type: 'boolean', required: true },
+                },
+              },
+              render: (_args, value) => [
+                {
+                  type: 'text',
+                  text:
+                    `${value.total} 个工具：${value.enabled} 个启用、${value.hidden} 个关闭。\n` +
+                    value.sources
+                      .map((s) => `- ${s.label}（${s.id}，${s.mode}）：${s.enabled} 开 / ${s.hidden} 关`)
+                      .join('\n') +
+                    (value.manageAvailable
+                      ? '\n\n用 tools_set 打开或关闭具体工具。'
+                      : '\n\n管理工具本身被关掉了，需要术在界面恢复。'),
+                },
+              ],
+            },
+            execute(args, exec) {
+              const index = ownerIndex()
+              const { known, hidden } = viewFor(exec.agent)
+              if (known.length === 0) {
+                throw new Error('tools_list: 这个会话还没有采到工具清单（需要一次工具可见的步骤）')
+              }
+              const modeOf = (sourceId) => {
+                const state = (rules.sources ?? {})[sourceId]
+                return state === 'on' ? 'all' : state === 'off' ? 'none' : 'inherit'
+              }
+              const filter = typeof args.filter === 'string' ? args.filter : 'all'
+              const only = typeof args.source === 'string' && args.source.length > 0 ? args.source : undefined
+
+              const rows = []
+              for (const toolName of [...known].sort()) {
+                const group = index === undefined ? { id: UNCLASSIFIED.id, label: '未归类' } : classify(toolName, index.owners, index.exact)
+                const isEnabled = !hidden.has(toolName)
+                if (filter === 'enabled' && !isEnabled) continue
+                if (filter === 'disabled' && isEnabled) continue
+                if (only !== undefined && group.id !== only && group.label !== only) continue
+                rows.push({ name: toolName, source: group.id, label: String(group.label ?? group.id), enabled: isEnabled })
+              }
+
+              const sourceMap = new Map()
+              for (const row of rows) {
+                if (!sourceMap.has(row.source)) {
+                  sourceMap.set(row.source, {
+                    id: row.source,
+                    label: row.label,
+                    mode: modeOf(row.source),
+                    enabled: 0,
+                    hidden: 0,
+                  })
+                }
+                const bucket = sourceMap.get(row.source)
+                if (row.enabled) bucket.enabled += 1
+                else bucket.hidden += 1
+              }
+
+              return Promise.resolve({
+                total: rows.length,
+                enabled: rows.filter((row) => row.enabled).length,
+                hidden: rows.filter((row) => !row.enabled).length,
+                sources: [...sourceMap.values()].sort((left, right) => right.enabled + right.hidden - (left.enabled + left.hidden)),
+                tools: rows.map((row) => ({
+                  name: row.name,
+                  source: row.source,
+                  enabled: row.enabled,
+                  base: modeOf(row.source),
+                })),
+                manageAvailable: !hidden.has('tools_set'),
+              })
+            },
+            presentCall: (args) => ({
+              card: 'generic',
+              title: 'List tools',
+              kind: 'read',
+              rawInput: args,
+            }),
+          }),
+        ),
+      'dsh-preset-tuning.tool(tools_list)',
+    )
+
+    ctx.effect(
+      () =>
+        ctx.tools.register(
+          defineToolFn({
+            name: 'tools_set',
+            description:
+              '开关工具。传 tool + enabled 控制单个工具，传 source + mode 控制整组。单个工具只在来源处于 inherit（单选）模式时有效——整组被设成 all 或 none 时，逐个开关没有意义。改动写进全局规则，永久生效。',
+            parameters: {
+              tool: {
+                type: 'string',
+                description: '具体工具名，例如 "mcp__notion__notion-create-pages"。',
+              },
+              enabled: {
+                type: 'boolean',
+                description: 'true 打开，false 关闭。',
+              },
+              source: {
+                type: 'string',
+                description: '来源 id，例如 "mcp:notion"。与 mode 一起用。',
+              },
+              mode: {
+                type: 'string',
+                enum: ['all', 'none', 'inherit'],
+                description: 'all 整组启用，none 整组关闭，inherit 回到单选（逐个工具算）。',
+              },
+            },
+            output: {
+              schema: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  ok: { type: 'boolean', required: true },
+                  target: { type: 'string', required: true },
+                  mode: { type: 'string', required: true },
+                  detail: { type: 'string', required: true },
+                },
+              },
+              render: (_args, value) => [{ type: 'text', text: value.detail }],
+            },
+            execute(args, exec) {
+              if (registryService === null) {
+                throw new Error('tools_set: 这个 preset 没有配置规则键（config.key），改动无处持久化')
+              }
+              const isSourceMode = typeof args.source === 'string' && args.source.length > 0
+              const isToolMode = typeof args.tool === 'string' && args.tool.length > 0
+
+              if (!isSourceMode && !isToolMode) {
+                throw new Error('tools_set: 要么传 tool + enabled，要么传 source + mode')
+              }
+
+              // 形状坑（踩过一次）：`setRules` 收的是**整个 key 的规则**
+              // `{ tools, skills }`，不是 tools 对象本身。传错会把 rules.json
+              // 写成扁平的结构，读取侧 `next?.tools === undefined` 于是判定
+              // 「没配规则」、退回内联默认值——表现就是 sources 里的整组开关
+              //（比如 rea: off）凭空失效，两百多个工具全部冒出来。
+              //
+              // 所以必须从 registry 取完整规则，只替换 tools 这一层。
+              const full = registryService.getRules(config.key) ?? {}
+              const currentTools = full.tools ?? rules
+              const next = {
+                ...currentTools,
+                deny: [...(currentTools.deny ?? [])],
+                allow: [...(currentTools.allow ?? [])],
+                except: [...(currentTools.except ?? [])],
+                sources: { ...(currentTools.sources ?? {}) },
+              }
+
+              // ── 整组 ────────────────────────────────────────────────────
+              if (isSourceMode) {
+                const mode = args.mode
+                if (mode !== 'all' && mode !== 'none' && mode !== 'inherit') {
+                  throw new Error('tools_set: 传 source 时必须同时给 mode（all / none / inherit）')
+                }
+                // source 既接受 id（"mcp:rea"）也接受 label（"rea"）。
+                // 但 sources 里的键**必须**是 id——预设侧查的是
+                // `sources[classify(tool).id]`，写成 label 会静默不生效。
+                const sourceId = resolveSourceId(args.source, exec.agent)
+                if (mode === 'inherit') delete next.sources[sourceId]
+                else next.sources[sourceId] = mode === 'all' ? 'on' : 'off'
+                const { persisted } = registryService.setRules(config.key, { ...full, tools: next, skills: full.skills ?? { deny: skillDeny } })
+                return Promise.resolve({
+                  ok: true,
+                  target: sourceId,
+                  mode,
+                  detail: `来源 ${sourceId} 已设为 ${mode}${persisted ? '' : '（仅内存，未能写盘）'}。整组模式下逐个工具开关无效。`,
+                })
+              }
+
+              // ── 单个工具 ────────────────────────────────────────────────
+              const toolName = args.tool
+              if (typeof args.enabled !== 'boolean') {
+                throw new Error('tools_set: 传 tool 时必须同时给 enabled（true / false）')
+              }
+              const { known, hidden } = viewFor(exec.agent)
+              if (!known.includes(toolName)) {
+                throw new Error(`tools_set: 不认识工具 "${toolName}"，先用 tools_list 查准确名字`)
+              }
+              const index = ownerIndex()
+              const group = index === undefined
+                ? { id: UNCLASSIFIED.id }
+                : classify(toolName, index.owners, index.exact)
+              const sourceMode = (next.sources ?? {})[group.id]
+              if (sourceMode === 'on' || sourceMode === 'off') {
+                throw new Error(
+                  `tools_set: 来源 ${group.id} 正处在整组模式（${sourceMode === 'on' ? 'all' : 'none'}），` +
+                    '单个工具开关不会生效。先把它设回 inherit（单选），再逐个调。',
+                )
+              }
+
+              const currentlyEnabled = !hidden.has(toolName)
+              if (args.enabled === currentlyEnabled) {
+                return Promise.resolve({
+                  ok: true,
+                  target: toolName,
+                  mode: 'tool',
+                  detail: `${toolName} 本来就是${currentlyEnabled ? '开' : '关'}着的，没有改动。`,
+                })
+              }
+
+              if (args.enabled) {
+                // 打开：加进 except（即使被某条 deny glob 匹配也保留），
+                // 同时去掉恰好写了它精确名的 deny 条目。
+                if (!next.except.includes(toolName)) next.except.push(toolName)
+                next.deny = next.deny.filter((pattern) => pattern !== toolName)
+              } else {
+                // 关闭：写精确名进 deny，并从 except 移除（否则会被它救回来）。
+                next.except = next.except.filter((pattern) => pattern !== toolName)
+                if (!next.deny.includes(toolName)) next.deny.push(toolName)
+              }
+
+              const { persisted } = registryService.setRules(config.key, { ...full, tools: next, skills: full.skills ?? { deny: skillDeny } })
+              return Promise.resolve({
+                ok: true,
+                target: toolName,
+                mode: 'tool',
+                detail: `${toolName} 已${args.enabled ? '打开' : '关闭'}${persisted ? '' : '（仅内存，未能写盘）'}。`,
+              })
+            },
+            presentCall: (args) => ({
+              card: 'generic',
+              title: 'Set tool state',
+              kind: 'other',
+              rawInput: args,
+            }),
+          }),
+        ),
+      'dsh-preset-tuning.tool(tools_set)',
+    )
+  }
 
   /**
    * 为一个 agent 重新计算并施加掩码。
@@ -517,6 +1016,23 @@ function apply(ctx, rawConfig) {
         }
       }
 
+      // 记下「算完规则之后，这个名字到底看不看得见」。
+      //
+      // 两条隐藏途径都要算进来：被 deny 命中的，以及配了 allow 却没被选中的。
+      // 这一步故意放在 except / sources / allow 全部处理完之后——中间任何一步
+      // 都可能把某个名字放回来，早了就会少报。
+      const allowConfigured = filter.allow !== undefined
+      const hiddenNow = []
+      for (const toolName of known) {
+        if (deny.has(toolName)) hiddenNow.push(toolName)
+        else if (allowConfigured && !keep.has(toolName)) hiddenNow.push(toolName)
+      }
+      entry.hidden = hiddenNow
+      entry.known = known
+      lastHidden = hiddenNow
+      lastHiddenSet = new Set(hiddenNow)
+      lastEnabled = known.filter((toolName) => !lastHiddenSet.has(toolName))
+
       if (filter.deny === undefined && filter.allow === undefined) {
         ctx.logger.debug?.('dsh-preset-tuning: 本会话没有需要改动的工具')
         return
@@ -567,7 +1083,7 @@ function apply(ctx, rawConfig) {
    */
   async function collectInventory() {
     const agent = lastAgent
-    if (agent === null) return { tools: lastKnownTools, skills: lastKnownSkills }
+    if (agent === null) return { tools: lastKnownTools, skills: lastKnownSkills, enabled: lastEnabled }
 
     try {
       const scoped = agent.ctx
@@ -601,7 +1117,7 @@ function apply(ctx, rawConfig) {
       // 保持上一次的技能清单。
     }
 
-    return { tools: lastKnownTools, skills: lastKnownSkills }
+    return { tools: lastKnownTools, skills: lastKnownSkills, enabled: lastEnabled }
   }
 
   // ── 订阅 Host 服务的规则 ──────────────────────────────────────────────────
@@ -609,6 +1125,9 @@ function apply(ctx, rawConfig) {
   if (config.key !== undefined) {
     ctx.inject(['tuningRegistry'], (child) => {
       const service = child.tuningRegistry
+      // 让 tools_set 能拿到写入通道。赋值必须在 register 之前——工具在 apply
+      // 期间就注册好了，但真正执行要等到某一步调用，那时这里已经跑过。
+      registryService = service
       const undo = service.register(config.key, (next) => {
         try {
           // 服务里的规则形状与内联一致；没配该 key 时回退到内联默认值。

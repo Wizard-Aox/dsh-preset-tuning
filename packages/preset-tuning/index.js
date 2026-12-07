@@ -368,6 +368,15 @@ function apply(ctx, rawConfig) {
       const baseline = Array.isArray(entry?.tools) ? entry.tools : null
       const baselineSet = new Set(baseline ?? [])
 
+      // ── 启用状态这一维 ────────────────────────────────────────────────────
+      // provider 给的 `enabled` 是「现在实际开着哪些」，`approved` 是「人手动
+      // 认可哪些」。两边都有数据才谈得上对比：缺一边就整维返回 null，让界面
+      // 不显示它，而不是显示一堆假的「非手动」。
+      const enabledList = Array.isArray(raw?.enabled) ? raw.enabled : null
+      const enabledSet = new Set(enabledList ?? [])
+      const approvedBaseline = Array.isArray(entry?.approved) ? entry.approved : null
+      const approvedSet = new Set(approvedBaseline ?? [])
+
       const added = baseline === null ? [] : current.filter((toolName) => !baselineSet.has(toolName))
       const missing = baseline === null ? [] : [...baselineSet].filter((toolName) => !currentSet.has(toolName))
 
@@ -375,7 +384,15 @@ function apply(ctx, rawConfig) {
       for (const toolName of [...current].sort()) {
         const group = classify(toolName, owners, exact)
         if (!buckets.has(group.id)) buckets.set(group.id, { ...group, tools: [] })
-        buckets.get(group.id).tools.push({ name: toolName, added: added.includes(toolName) })
+        const isEnabled = enabledList === null ? undefined : enabledSet.has(toolName)
+        buckets.get(group.id).tools.push({
+          name: toolName,
+          added: added.includes(toolName),
+          // 开着 / 关着。undefined = 这一维没有数据。
+          enabled: isEnabled,
+          // 只有「开着、但没有被手动认可」才值得标出来——那是 Agent 自己开的。
+          unapproved: isEnabled === true && approvedBaseline !== null && !approvedSet.has(toolName),
+        })
       }
 
       const groups = [...buckets.values()].sort((a, b) => {
@@ -423,6 +440,19 @@ function apply(ctx, rawConfig) {
         addedSkills,
         missingSkills,
         // 展示顺序（纯 UI 偏好）：{ core: [...], mcp: [...], skills: [...] }
+        // ── 手动认可这一维 ────────────────────────────────────────────────
+        // 缺一边数据就整维为 null，界面据此不画这一维。
+        approved: approvedBaseline,
+        // 开着、但没有任何人手动认可过 → 是 Agent 自己开的
+        unapprovedEnabled:
+          enabledList === null || approvedBaseline === null
+            ? null
+            : enabledList.filter((name) => !approvedSet.has(name)).sort(),
+        // 手动认可过、但现在关着 → 偏离了人的意志（谁关的这里分不出来，但能看到）
+        approvedButDisabled:
+          enabledList === null || approvedBaseline === null
+            ? null
+            : [...approvedSet].filter((name) => !enabledSet.has(name)).sort(),
         order: entry?.order ?? {},
         baselineAt: typeof entry?.updatedAt === 'string' ? entry.updatedAt : null,
         generatedAt: new Date().toISOString(),
@@ -456,30 +486,49 @@ function apply(ctx, rawConfig) {
       return { order: state[key].order }
     },
 
-    /** 把当前清单记为基线（清掉所有新增/失效标记），工具与技能一起记。 */
+    /**
+     * 把当前清单记为基线（清掉所有新增/失效标记），工具、技能、手动启用一起记。
+     *
+     * `enabled` 来自预设插件的上报——它算得出「现在实际开着哪些工具」，
+     * 基线侧只存结果、不重算规则。老版本上报没有这个字段时不动 approved。
+     */
     async acknowledge(key) {
       const provider = inventories.get(key)
       if (provider === undefined) throw new Error(`tuning-registry: "${key}" 尚未上报清单`)
       const raw = await provider()
       const tools = Array.isArray(raw) ? raw : raw?.tools ?? []
       const skills = Array.isArray(raw) ? [] : (raw?.skills ?? []).map((skill) => skill.name)
-      return service.setBaseline(key, tools, skills)
+      const enabled = Array.isArray(raw?.enabled) ? raw.enabled : undefined
+      return service.setBaseline(key, tools, skills, enabled)
     },
 
     /**
      * 直接指定基线。界面里"删除某个失效工具"就是把它从基线里去掉；
      * 只传工具时不改动已记录的技能基线。
+     *
+     * `approved` 是第二份基线：**手动认可的启用集合**。它和 `tools` 回答的
+     * 不是同一个问题——`tools` 记「有哪些工具存在」，`approved` 记「哪些工具
+     * 应该开着」。分开存的原因：工具的存在性由环境决定（装了什么插件、MCP
+     * 连没连上），启用状态由人的意志决定，两者的变化节奏完全不同。
+     *
+     * 传 `undefined` 表示不动这份数据——`setBaseline` 的另一个调用方（界面
+     * 删失效工具）就不该顺手改写它。
+     *
      * @param {string} key - 规则键。
      * @param {string[]} names - 新的工具基线。
      * @param {string[]} [skills] - 新的技能基线；省略则保留原值。
-     * @returns {{count: number, skillCount: number}} 写入后的基线长度。
+     * @param {string[]} [approved] - 新的手动启用基线；省略则保留原值。
+     * @returns {{count: number, skillCount: number, approvedCount: number}} 写入后的长度。
      */
-    setBaseline(key, names, skills) {
+    setBaseline(key, names, skills, approved) {
       if (typeof key !== 'string' || key.length === 0) {
         throw new TypeError('tuning-registry: setBaseline() 的 key 必须是非空字符串')
       }
       if (!Array.isArray(names) || names.some((item) => typeof item !== 'string')) {
         throw new TypeError('tuning-registry: setBaseline() 的 names 必须是字符串数组')
+      }
+      if (approved !== undefined && (!Array.isArray(approved) || approved.some((item) => typeof item !== 'string'))) {
+        throw new TypeError('tuning-registry: setBaseline() 的 approved 必须是字符串数组')
       }
       const state = loadState()
       const previous = state[key] ?? {}
@@ -488,9 +537,67 @@ function apply(ctx, rawConfig) {
         updatedAt: new Date().toISOString(),
         tools: [...new Set(names)].sort(),
         ...(skills === undefined ? {} : { skills: [...new Set(skills)].sort() }),
+        ...(approved === undefined ? {} : { approved: [...new Set(approved)].sort() }),
       }
       writeJsonAtomic(STATE_FILE, state)
-      return { count: state[key].tools.length, skillCount: state[key].skills?.length ?? 0 }
+      return {
+        count: state[key].tools.length,
+        skillCount: state[key].skills?.length ?? 0,
+        approvedCount: state[key].approved?.length ?? 0,
+      }
+    },
+
+    /**
+     * 手动认可 / 取消认可某个工具的启用状态。**只由界面调用**。
+     *
+     * 为什么单开一个方法而不是复用 setBaseline：这是增量操作。界面上点开一个
+     * 工具，只是多认可了一个，不该顺带把整份存在性基线重刷一遍（那会清掉
+     * 别处还没处理的 [新增] / [失效] 标记）。
+     *
+     * Agent 的 `tools_set` 走 `setRules`，永远不碰这里——所以它开的工具会一直
+     * 挂在「非手动启用」里，直到人在界面上点一次。
+     *
+     * **首次调用的初始化**：`approved` 还不存在时，先把「当前实际开着的全部」
+     * 视为已认可，再应用本次变更。不这样做的话，升级后第一次点开关会把另外
+     * 一百多个开着的工具一次性标成「Agent 开」——全是假阳性，这一维就废了。
+     *
+     * 取的是**改动之后**的启用集（界面是先 setRules 再调这里），所以「关掉某
+     * 个工具」时它本来就不在集合里，随后的 delete 是空操作，结果正确。
+     *
+     * @param {string} key - 规则键。
+     * @param {string} toolName - 工具名。
+     * @param {boolean} approved - true 认可，false 撤销认可。
+     * @returns {Promise<{approved: string[]}>} 写入后的集合。
+     */
+    async approve(key, toolName, approved) {
+      if (typeof key !== 'string' || key.length === 0) {
+        throw new TypeError('tuning-registry: approve() 的 key 必须是非空字符串')
+      }
+      if (typeof toolName !== 'string' || toolName.length === 0) {
+        throw new TypeError('tuning-registry: approve() 的 toolName 必须是非空字符串')
+      }
+      const state = loadState()
+      const previous = state[key] ?? {}
+      let set
+      if (Array.isArray(previous.approved)) {
+        set = new Set(previous.approved)
+      } else {
+        set = new Set()
+        const provider = inventories.get(key)
+        if (provider !== undefined) {
+          try {
+            const raw = await provider()
+            if (Array.isArray(raw?.enabled)) for (const name of raw.enabled) set.add(name)
+          } catch {
+            // 读不到就按空集起步：宁可漏标，也不要凭空发明认可记录。
+          }
+        }
+      }
+      if (approved === false) set.delete(toolName)
+      else set.add(toolName)
+      state[key] = { ...previous, approved: [...set].sort() }
+      writeJsonAtomic(STATE_FILE, state)
+      return { approved: state[key].approved }
     },
   }
 
@@ -607,6 +714,17 @@ async function dispatchTuning(registry, endpoint, payload) {
       const key = requireKey(payload)
       if (key === undefined) return failEnvelope('tuning/bad-request', 'key 必须是非空字符串')
       return { ok: true, value: registry.setBaseline(key, payload?.names ?? []) }
+    }
+
+    // 手动认可 / 撤销认可某个工具。只有界面调它，Agent 的 tools_set 不碰基线。
+    case 'approve': {
+      const key = requireKey(payload)
+      if (key === undefined) return failEnvelope('tuning/bad-request', 'key 必须是非空字符串')
+      const toolName = payload?.tool
+      if (typeof toolName !== 'string' || toolName.length === 0) {
+        return failEnvelope('tuning/bad-request', 'tool 必须是非空字符串')
+      }
+      return { ok: true, value: await registry.approve(key, toolName, payload?.approved !== false) }
     }
 
     // 保存某一分段的展示顺序（纯 UI 偏好）

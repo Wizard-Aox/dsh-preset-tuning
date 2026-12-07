@@ -1,6 +1,6 @@
 {
   "name": "dsh-preset-tuning",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "按 preset 过滤工具、隐藏技能，并提供 Web 配置界面",
   "type": "module",
   "license": "MIT",

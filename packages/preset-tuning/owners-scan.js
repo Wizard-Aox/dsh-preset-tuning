@@ -131,17 +131,29 @@ async function listPackages(root) {
 
 /**
  * 从一个源码文件里抓出工具名，累积到 names。
+ *
+ * `strict` 用于「没有 lib/ 的包」——那类包扫描时看的是包根下所有 .js，
+ * 其中混着实现代码和注释，宽泛的规则会把普通字符串当成工具名。
+ *
+ * 实测过的误报：`real.provider ?? 'unknown'` 被规则 ⑤ 捞成工具 `unknown`；
+ * 更糟的是误报里的真名（如 `exit_plan_mode`）会**覆盖**它原本的归属包。
+ * 所以严格模式只留「名字后面紧跟 parameters:」和「defineTool」这两条，
+ * 它们要求明显的注册上下文。宁可漏成未归类，也不要把归属搅乱。
+ *
  * @param {string} source - 源码文本。
  * @param {Set<string>} names - 累积结果。
+ * @param {boolean} [strict] - 只用高置信度规则。
  */
-function extractToolNames(source, names) {
+function extractToolNames(source, names, strict = false) {
   // ① register( 附近，且窗口里有 parameters
-  const registerRe = /\.tools\.register\s*\(/g
-  let match
-  while ((match = registerRe.exec(source)) !== null) {
-    const window = source.slice(match.index, match.index + 1200)
-    if (!window.includes('parameters')) continue
-    for (const found of window.matchAll(/name:\s*["']([a-z][a-zA-Z0-9_]*)["']/g)) names.add(found[1])
+  if (!strict) {
+    const registerRe = /\.tools\.register\s*\(/g
+    let match
+    while ((match = registerRe.exec(source)) !== null) {
+      const window = source.slice(match.index, match.index + 1200)
+      if (!window.includes('parameters')) continue
+      for (const found of window.matchAll(/name:\s*["']([a-z][a-zA-Z0-9_]*)["']/g)) names.add(found[1])
+    }
   }
 
   // ② 名字与注册分离的定义对象
@@ -155,6 +167,8 @@ function extractToolNames(source, names) {
   for (const found of source.matchAll(/defineTool\s*\(\s*\{[\s\S]{0,400}?name:\s*["']([a-z][a-zA-Z0-9_]*)["']/g)) {
     names.add(found[1])
   }
+
+  if (strict) return
 
   const isToolFile = source.includes('.tools.register') || source.includes('defineTool')
 
@@ -190,12 +204,21 @@ async function scanPackage(dir) {
 
   const names = new Set()
   const files = await listJsFiles(join(dir, 'lib'))
-  if (files.length === 0) {
-    for (const candidate of ['index.js', 'client.js']) files.push(join(dir, candidate))
+  // 有没有 lib/ 决定「置信度口径」：有 lib/ 的是官方/规范包，宽规则照旧；
+  // 没有 lib/ 的走包根全扫，必须收紧，否则注释和普通字符串都会被当成工具名。
+  const hasLib = files.length > 0
+  if (!hasLib) {
+    // 没有 lib/ 的第三方包会把代码直接放在包根，而且入口文件名是自己挑的。
+    // 只认 index.js / client.js 会漏掉——本插件就把 tools_list / tools_set
+    // 定义在 preset.js 里，于是它们一直被归到「未归类」。
+    // 扫包根这一层的全部 .js；不递归，避免钻进 node_modules。
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.js')) files.push(join(dir, entry.name))
+    }
   }
   for (const file of files) {
     try {
-      extractToolNames(await readFile(file, 'utf8'), names)
+      extractToolNames(await readFile(file, 'utf8'), names, !hasLib)
     } catch {
       // 读不了的文件忽略。
     }
