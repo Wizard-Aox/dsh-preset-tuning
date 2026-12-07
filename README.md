@@ -274,29 +274,18 @@ node tools/gen-owners.mjs [<node_modules 根>]
 改 Host 侧代码（`index.js` / `preset.js` / `owners.js` / `owners-scan.js` 等）：
 **必须重启 DSH**，禁用/启用不够（ESM 模块缓存）。
 
-## 发布到插件市场
+## 仓库里的 market/index.json
 
-`market/index.json` 是市场索引（format 1），字段与校验规则由
-`@deepseek-ai/dsh-plugin-market-index` 定义。发布顺序：
+它不是 npm 发布所需的产物，而是给 **DSH 内置市场的索引源**用的：用户在
+「设置 → 插件 → 发现 → 添加索引源」里贴一个 JSON URL，就能浏览和安装里面的插件。
 
-```bash
-# 1. 发到 npm
-pnpm --dir packages/preset-tuning publish
+只有想让别人通过这个途径找到你时才需要维护它——正常发 npm 加 GitHub topic 就够了。
 
-# 2. 把 index.json 里的 version / publishTimestamp 改成实际值
-#    publishTimestamp 是 Unix 秒，不是毫秒
-
-# 3. 校验（用官方校验器，别靠眼看）
-#    见下方一行命令
-
-# 4. 把 index.json 放到一个 https 地址，用户在市场设置里加这个 URL
-```
+维护顺序：改 `version` 与 `publishTimestamp`（Unix 秒，不是毫秒）→ 用
+`@deepseek-ai/dsh-plugin-market-index` 的 `parseMarketIndex` 校验 → 托管到一个 https 地址。
 
 校验：
 
 ```bash
 node --input-type=module -e "import {readFileSync} from 'node:fs'; import {parseMarketIndex} from '@deepseek-ai/dsh-plugin-market-index'; console.log(parseMarketIndex(JSON.parse(readFileSync('market/index.json','utf8')), 'https://x/index.json').plugins.length)"
 ```
-
-注意：索引里只有一个包（`dsh-preset-tuning`），Host 服务、端点、页面都在里面。
-以前拆成 `dsh-preset-tuning` + `dsh-tuning-ui` 两个包，合并后版本号统一，不再需要配套使用。
