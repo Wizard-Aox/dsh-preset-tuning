@@ -4,7 +4,7 @@
 
 适用于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）。
 
-## 装
+## 如何安装
 
 ```bash
 dsh plugin --profile web add dsh-preset-tuning
@@ -12,19 +12,19 @@ dsh plugin --profile web add dsh-preset-tuning
 
 然后重启 `dsh`。
 
-## 它做什么
+## 它能做什么
 
 ```
-┌─ 工具过滤 ────────────────────────────────────────────────────┐
-│ tools.deny   匹配到的工具从本会话隐藏（工具 schema 成本归零）  │
-│ tools.allow  只保留匹配到的工具（慎用，会清空其余）            │
-│ tools.except 例外，即使被 deny 匹配也保留                      │
-│ tools.sources 来源级三态：整组启用 / 整组关闭 / 按工具逐个算   │
-│ tools.dryRun 只记日志不生效，用来验证规则                      │
-└───────────────────────────────────────────────────────────────┘
-┌─ 技能隐藏 ────────────────────────────────────────────────────┐
-│ skills.deny  在 preset 层注册同名影子，指定技能对本 preset 不可见 │
-└───────────────────────────────────────────────────────────────┘
+> 工具过滤 
+- tools.deny   匹配到的工具从本会话隐藏（工具 schema 成本归零） 
+- tools.allow  只保留匹配到的工具（慎用，会清空其余）           
+- tools.except 例外，即使被 deny 匹配也保留                    
+- tools.sources 来源级三态：整组启用 / 整组关闭 / 按工具逐个算  
+- tools.dryRun 只记日志不生效，用来验证规则                     
+
+> 技能隐藏
+- skills.deny  在 preset 层注册同名影子，指定技能对本 preset 不可见
+
 ```
 
 被隐藏的工具真的从模型可见的工具清单里消失，不只是提示它别用。
@@ -58,7 +58,9 @@ dsh plugin --profile web add dsh-preset-tuning
 
 ## 配置界面
 
-装好之后在 **设置 → 注入筛选** 里，可以按来源分组查看工具、逐个开关、整组三态切换。界面写的也是同一份 `rules.json`，改完不用重启。
+ **设置 → 内置插件 → 注入筛选** 
+可以按来源分组查看工具、逐个开关、整组三态切换。
+界面写的也是同一份 `rules.json`，改完不用重启。
 
 ## 给 Agent 的两个工具
 

@@ -6,15 +6,31 @@
 而提供它们的插件**照常运行**。
 
 ```
-┌─ preset 平面 ────────────────────────────────────────────┐
-│  dsh-preset-tuning/preset                                │
-│    订阅规则 → 对每个 agent 施加工具掩码 → 注册技能影子      │
-├─ profile 平面 ───────────────────────────────────────────┤
-│  dsh-preset-tuning                                        │
-│    Host：规则 / 清单 / 基线 / 排序 + POST /api/tuning      │
-│    Client：「注入筛选」页面（挂在同一行上）                 │
-└──────────────────────────────────────────────────────────┘
+profile 平面 · 一行 dsh-preset-tuning
+├─ Host    规则 / 清单 / 基线 / 排序 + POST /api/tuning
+└─ Client  「注入筛选」页面（挂在同一行上）
+
+preset 平面 · 一行 dsh-preset-tuning/preset
+├─ 订阅规则
+├─ 对每个 agent 施加工具掩码
+└─ 注册技能影子
 ```
+
+## 它能做什么
+
+> 工具过滤
+
+- `tools.deny` 匹配到的工具从本会话隐藏（工具 schema 成本归零）
+- `tools.allow` 只保留匹配到的工具（慎用，会清空其余）
+- `tools.except` 例外，即使被 deny 匹配也保留
+- `tools.sources` 来源级三态：整组启用 / 整组关闭 / 按工具逐个算
+- `tools.dryRun` 只记日志不生效，用来验证规则
+
+> 技能隐藏
+
+- `skills.deny` 在 preset 层注册同名影子，指定技能对本 preset 不可见
+
+被隐藏的工具真的从模型可见的工具清单里消失，不只是提示它别用。
 
 ## 目录结构
 
@@ -24,7 +40,7 @@ dsh-preset-tuning/
 │   └─ preset-tuning/          一个包，三个面
 │       ├─ preset.js           preset 平面的工具掩码、技能影子、提示词段
 │       ├─ index.js            profile 平面：Host 服务 + POST /api/tuning
-│       ├─ client.js           浏览器半侧：设置 → 插件 → 注入筛选
+│       ├─ client.js           浏览器半侧：设置 → 内置插件 → 注入筛选
 │       ├─ owners.js           归属逻辑（界面分组与运行期掩码共用）
 │       ├─ owners-scan.js      静态扫描安装目录，推导「工具 → 归属组」
 │       └─ ARCHITECTURE.md     内部设计细则
@@ -34,6 +50,12 @@ dsh-preset-tuning/
 ## 安装
 
 **第一步：装上包**（profile 平面）
+
+```bash
+dsh plugin --profile web add dsh-preset-tuning
+```
+
+开发时也可以直接指向本地源码：
 
 ```bash
 pnpm add file:<本仓库>/packages/preset-tuning
@@ -60,7 +82,7 @@ preset 的插件列表里加：
 > 为什么不能自动：profile 平面的插件不在 agents 作用域里，收不到 `agent/created`。
 > 想按 agent 施加限制，就必须挂在那个 preset 内部。
 
-改完重启 DSH。之后打开 **设置 → 插件 → 注入筛选**。
+改完重启 DSH。之后打开 **设置 → 内置插件 → 注入筛选**。
 
 ## 配置
 
@@ -133,9 +155,21 @@ Agent 不能改工具，把 `tools_set` 写进 `tools.deny` 就行——不需�
 
 ### 工具可用性说明是自动生成的
 
-`preset-tuning:notice` 段落不再手写。插件按**实际隐藏了哪些工具、分属哪些
-来源**生成，粒度是「来源整组 + 计数」（「Notion 12 项、其它 1 项」），不逐个
-列名字——几十行名单塞进系统提示词太贵，要具体名字时让 Agent 调 `tools_list`。
+`preset-tuning:notice` 段落不再手写。插件按**实际隐藏了哪些工具、分属哪些来源**
+生成，粒度是「删减的组 + 该组实时可用数」：
+
+```
+可用工具（102/398）
+已删减：notion 55/77、rea 0/274；其余 23 组未改动
+```
+
+两个刻意的取舍：
+
+- **一定带分母**。只报「N 个未启用」会让人以为丢了 N 个能力，而一整套 rea
+  就能占掉两百多——有分母才看得出那只是「主动收起了大部分」。
+- **未列出的组要明说一句「N 组未改动」**。不写这句，读者分不清是「其余都完整」
+  还是「漏列了」；写了就是断言，覆盖所有没出现的组。这一句换来的是省掉二十多个
+  `(N/N)`——那些占总篇幅八成、信息量为零。
 
 隐藏数为 0 时返回空串，整段自动消失。规则一变文本跟着变，所以不会说假话。
 
@@ -189,24 +223,27 @@ Agent 开 / 本该开却关     approved 维：当前开着 ↔ 手动认可
 工具注册表只存 `名字 → 定义`，不记录来源；生成的 api-catalog 也只覆盖 Service/Event。
 所以"这个工具是哪个插件注册的"只能靠**扫描安装目录**。
 
-`owners-scan.js` 覆盖五种注册写法：
+`owners-scan.js` 认五种注册写法，但按包的形态分两档置信度：
 
-```js
-ctx.tools.register({ name: "x", parameters })         ① 内联定义
-const t = { name: "x", parameters }; register(t)      ② 名字与注册分离
-defineTool({ name: "x" })                             ③ 显式构造
-export const X = 'x';  name: X                        ④ 常量引用
-config.toolName ?? "x" / z.string().default("x")      ⑤ 配置默认值
+```
+有 lib/ 的包（官方 / 规范包）
+├─ 扫整个 lib/，五种写法全用
+└─ 必须扫全，不能只读入口——plugin_manager 定义在 lib/types/tools.js
+
+没有 lib/ 的包（第三方小包）
+├─ 扫包根这一层的全部 .js，不能只认 index.js / client.js
+└─ 只用高置信度规则：名字紧跟 parameters:、或 defineTool({ name })
 ```
 
-两条硬要求：
+两档的原因：包根混着实现代码和注释，宽规则会把普通字符串当成工具名。实测
+`real.provider ?? 'unknown'` 被捞成工具 `unknown`；更糟的是**误报里的真名会抢走
+它原本的归属**——`exit_plan_mode` 一度从 `plan-mode` 被划到本插件。
 
-- **必须扫整个 `lib/`，不能只读入口**——`plugin_manager` 就定义在 `lib/types/tools.js`
-- **必须递归进 `<pkg>/node_modules/@deepseek-ai`**——DSH 的依赖是嵌套安装的，
-  绝大多数插件在那个位置
+**误判不是无害的**：扫描结果虽然只对实时存在的工具生效，但归属会被后扫到的包
+覆盖。所以宁可漏成「未归类」，也不要用宽规则去猜。
 
-**误判无害**：扫描结果只是候选，归类时只对**实时存在**的工具生效，不存在的名字自动失效。
-所以规则可以放宽以换召回率。
+注册根还要递归进 `<pkg>/node_modules/@deepseek-ai`——DSH 的依赖是嵌套安装的，
+绝大多数插件在那个位置。
 
 ### 自愈
 
@@ -215,6 +252,7 @@ config.toolName ?? "x" / z.string().default("x")      ⑤ 配置默认值
 
 ## 限制
 
+- **规则是全局的**。`rules.json` 对全部会话生效，Agent 用 `tools_set` 改的东西也一样。
 - **`skill` 装载器工具不能关**。关掉它会让**整个技能目录**不再发布——想禁用某个技能，
   用技能区的开关，不要动这个工具。
 - **零工具的组件不显示**。页面列的是工具，不是 Loader 行；只挂服务的插件不会出现。
