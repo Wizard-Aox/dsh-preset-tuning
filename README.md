@@ -1,11 +1,10 @@
 # dsh-preset-tuning
 
-* 提供基于单个preset为单位的工具管理能力，以及两个Agent可以使用的工具 *
+* 提供基于单个preset为单位的工具管理能力（UI界面），以及两个Agent可以使用的工具
 
-按 **agent preset** 过滤工具、隐藏技能，并提供一个 Web 页面来调。
-
-同一次改动只影响所选 preset：工具的 schema 不再进入上下文，技能从目录里消失，
-而提供它们的插件**照常运行**。
+同一次改动只影响所选 preset：
+工具的 schema 不再进入上下文，技能从目录里消失，
+而提供它们的插件将不受影响。
 
 ```
 profile 平面 · 一行 dsh-preset-tuning
