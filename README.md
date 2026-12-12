@@ -1,6 +1,8 @@
 # dsh-preset-tuning
 
-* 提供基于单个preset为单位的工具管理能力（UI界面），以及两个Agent可以使用的工具
+* 提供基于单个preset为单位的工具管理UI界面
+* 提供两个Agent使用的skill和tools管理工具
+
 
 * 改动只影响所选 preset
 * 关闭工具的 schema 不进入上下文
