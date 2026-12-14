@@ -422,7 +422,7 @@ window.__ModuleLoader__.load({
           { style: S.page },
           h('div', { style: S.card },
             h('h2', { style: S.title }, '注入筛选'),
-            h('p', { style: S.sub }, '还没有任何 preset 配置了规则键。先在一个 preset 的 preset-tuning 行里写 config.key。'),
+            h('p', { style: S.sub }, '还没有可管理的 preset。确认插件已启用，并且 DSH 已加载 agent preset 注册表。'),
           ),
         )
       }

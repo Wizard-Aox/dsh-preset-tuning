@@ -3,9 +3,11 @@
 按 preset 裁剪「模型在这个会话里能看到什么」：**工具过滤** + **提示词注入**，并带一个网页配置界面。
 
 ```
-Preset  平面  preset.js     订阅规则 → 施加工具掩码 + 技能影子 + 提示词段落
+Host 运行期   runtime.js    监听 agent/created → 按 preset id 施加工具掩码 + 技能影子
++ 说明段落 + tools_list / tools_set（注册在 profile 平面）
 Profile 平面  index.js      Host 服务：规则、工具清单、基线、排序；开 POST /api/tuning
 浏览器  半侧  client.js     设置 → 插件 → 注入筛选（挂在同一行上）
+旧版兼容      preset.js     仅保留旧 preset 行可用：prompt 段落 + 旧内联规则默认值
 ```
 
 2026-11-28 之前这是两个包（Host 服务一个、界面一个，插件页两张卡）。
@@ -34,6 +36,8 @@ Host 入口和客户端挂靠点。
 | `register(key, handler)` | 订阅规则；注册时立即推一次，之后文件变化再推 |
 | `setRules(key, rules)` | 写规则：更新内存 + 落盘 + 通知订阅者 |
 | `declareInventory(key, provider)` | 预设插件上报「我遮蔽前的工具全集」 |
+| `watch(handler)` | 观察任何键的规则变化（运行期重算用） |
+| `registerDefaults(key, rules)` | 旧 preset 行的内联规则作为默认值（rules.json 优先） |
 | `listPresetTools(key)` | 按归属分组 + 相对基线标出 `added` / `missing` |
 | `acknowledge(key)` | 把当前清单记为基线（清掉所有标记） |
 | `setBaseline(key, names)` | 直接指定基线——界面里「删除某个失效工具」用这个 |
@@ -105,7 +109,7 @@ preset 内 plugins 列表里的行            → name: '../../plugins/dsh-prese
 | `allow` | 非空时**只保留**匹配的工具（会清空其余，慎用） |
 | `dryRun` | `true` 时只记日志不生效，用来验证规则 |
 
-- 顶层键 = preset 行里 `config.key` 的名字
+- 顶层键 = agent preset 的 id（`agentPresets.composedPreset(agent.ctx)`）
 - **文件被修改后立即生效**：registry 重新加载 → 通知订阅者 → 撤销旧掩码 → 施加新掩码。
   连正在进行的会话都换，不用重启、不用新建。
 - JSON 解析失败时**保留上一次的规则**（一次手滑不该让所有会话失去过滤）

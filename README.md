@@ -12,12 +12,11 @@
 ```
 profile 平面 · 一行 dsh-preset-tuning
 ├─ Host    规则 / 清单 / 基线 / 排序 + POST /api/tuning
+│   └─ 运行期  监听所有 agent/created，按 preset id 施加掩码 / 技能影子 / 说明段落 / 管理工具
 └─ Client  「注入筛选」页面（挂在同一行上）
 
-preset 平面 · 一行 dsh-preset-tuning/preset
-├─ 订阅规则
-├─ 对每个 agent 施加工具掩码
-└─ 注册技能影子
+preset 平面 · 可选（0.5.0 起不再需要）
+└─ 旧版 `dsh-preset-tuning/preset` 行退化成兼容壳：prompt 段落 + 旧内联规则默认值
 ```
 
 ## 它能做什么
@@ -42,7 +41,9 @@ preset 平面 · 一行 dsh-preset-tuning/preset
 dsh-preset-tuning/
 ├─ packages/
 │   └─ preset-tuning/          一个包，三个面
-│       ├─ preset.js           preset 平面的工具掩码、技能影子、提示词段
+│       ├─ runtime.js          Host 运行期：按 preset id 施加掩码、技能影子、说明、管理工具
+│       ├─ rules.js            纯规则函数：归一化、glob、掩码计算
+│       ├─ preset.js           旧版兼容壳（prompt 段落 + 旧内联规则默认值）
 │       ├─ index.js            profile 平面：Host 服务 + POST /api/tuning
 │       ├─ client.js           浏览器半侧：插件 → 注入筛选
 │       ├─ owners.js           归属逻辑（界面分组与运行期掩码共用）
@@ -72,21 +73,14 @@ pnpm add file:<本仓库>/packages/preset-tuning
 tuning-registry   → dsh-preset-tuning（Host 服务 + 端点 + 页面）
 ```
 
-**第二步：在目标 preset 里加一行**（preset 平面）
+**第二步：重启 DSH，打开 插件 → 注入筛选**。
 
-preset 的插件列表里加：
+0.5.0 起不需要在 preset 里加任何行：profile 平面的 Host 插件监听所有
+`agent/created`，用 `agentPresets.composedPreset(agent.ctx)` 读出 preset id，
+规则键即 preset id，所以系统内置 preset（standard / chat / ptc / minimal / cordis）
+和自定义 preset 都自动受管。
 
-```yaml
-- id: preset-tuning
-  name: dsh-preset-tuning/preset
-  config:
-    key: my-preset       # 规则文件的键名，也是页面上的 preset 标识
-```
-
-> 为什么不能自动：profile 平面的插件不在 agents 作用域里，收不到 `agent/created`。
-> 想按 agent 施加限制，就必须挂在那个 preset 内部。
-
-改完重启 DSH。之后打开 **插件 → 注入筛选**。
+旧版本装过 `dsh-preset-tuning/preset` 行的配置仍然兼容（退化成兼容壳）；新用户不用加。
 
 ## 配置
 
@@ -128,8 +122,9 @@ preset 的插件列表里加：
 agent.ctx.tools.restrict({ deny: [...], allow: [...], except: [...] })
 ```
 
-掩码对**祖先作用域**的工具生效——preset 作用域是 agent 作用域的祖先，所以能隐藏
-profile 平面注册的工具（含全部 MCP 工具）。被隐藏的工具 schema 完全退出上下文。
+掩码对**继承层**的工具生效——agent 作用域的限制覆盖全局层与 preset 作用域，
+所以能隐藏 profile 平面注册的工具和 preset 里的工具（含全部 MCP 工具）。
+被隐藏的工具 schema 完全退出上下文。
 
 ### 管理工具：`tools_list` / `tools_set`
 
@@ -143,7 +138,7 @@ tools_set    { tool, enabled }         单个工具，仅在来源为 inherit �
 
 三个要点：
 
-**注册在 preset 作用域**，所以它们和普通工具一样受 `restrict()` 管。想让
+**注册在 profile 平面（全局工具）**，所以它们和普通工具一样受 `restrict()` 管。想让
 Agent 不能改工具，把 `tools_set` 写进 `tools.deny` 就行——不需要另一套权限
 系统。只留 `tools_list` = 只能看不能改；两个都 deny = 完全碰不到。
 
@@ -185,7 +180,7 @@ Agent 不能改工具，把 `tools_set` 写进 `tools.deny` 就行——不需�
 `scope` / `cwd` / `signal`。但它和工具注册表同一形状：**按作用域分层，更近的层遮蔽
 更远的同名技能**。
 
-所以在 preset 作用域注册一个同名"影子"：
+所以在 agent 作用域注册一个同名"影子"：
 
 ```js
 ctx.skills.register({
@@ -261,7 +256,9 @@ Agent 开 / 本该开却关     approved 维：当前开着 ↔ 手动认可
   用技能区的开关，不要动这个工具。
 - **零工具的组件不显示**。页面列的是工具，不是 Loader 行；只挂服务的插件不会出现。
 - **项目内技能没有包名**（路径里没有 `node_modules`），会落到 `filesystem` 组。
-- **清单需要活跃会话**。该 preset 还没跑过会话时，服务拿不到清单。
+- **清单**优先从该 preset 的活跃会话读取；没有活跃会话时借 preset 注册表的一代
+  作用域读取（系统 preset 也能看），但按需加载到会话里的 MCP 工具只会出现在
+  加载它的那个会话的清单里。
 - **扫描认不出动态拼出来的工具名**，这类会留在「未归类」，但依然可配置。
 
 ## 开发

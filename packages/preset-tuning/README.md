@@ -23,7 +23,7 @@ dsh plugin --profile web add dsh-preset-tuning
 - tools.dryRun 只记日志不生效，用来验证规则                     
 
 > 技能隐藏
-- skills.deny  在 preset 层注册同名影子，指定技能对本 preset 不可见
+- skills.deny  在 agent 作用域注册同名影子，指定技能只对该 preset 的会话不可见
 
 ```
 
@@ -31,30 +31,31 @@ dsh plugin --profile web add dsh-preset-tuning
 
 ## 配置
 
-在 preset 里挂一行：
+**装好即可用，不需要改任何 preset。** 运行期由 profile 平面的 Host 插件按 agent 的
+preset id 统一生效：系统内置的 standard / chat / ptc / minimal / cordis 和所有自定义
+preset 都会出现在「注入筛选」页面的 preset 选择中。
 
-```yaml
-- id: preset-tuning
-  name: 'dsh-preset-tuning/preset'
-  config:
-    key: my-preset
-    tools:
-      deny:
-        - 'mcp__notion__notion-calendar-*'
-      except:
-        - 'pwsh'
-      sources:
-        'mcp:rea': 'off'
+规则键就是 preset id。规则存于 `$DSH_HOME/preset-tuning/rules.json`，在界面上改动后
+立刻生效（连当前会话都不用重启）。
+
+```jsonc
+{
+  "my-preset": {
+    "tools": {
+      "deny": ["mcp__notion__notion-calendar-*"],
+      "allow": [],
+      "except": ["pwsh"],
+      "sources": { "mcp:rea": "off" }
+    },
+    "skills": { "deny": ["archify"] }
+  }
+}
 ```
 
-规则有两个来源，后者优先：
-
-```
-1. 上面的内联 config.tools        写在 preset 里，会话创建时定
-2. $DSH_HOME/preset-tuning/rules.json   运行时状态，改了立刻生效
-```
-
-`key` 是订阅名。文件里没有这个键时回退到内联值。
+旧版兼容：已有 preset YAML 里如果还挂着 `dsh-preset-tuning/preset` 行，不会报错——
+它退化成兼容壳，仍注册 `config.prompts.sections`；`config.key` + 内联 `tools/skills`
+会注册为该 key 的默认规则（`config.key` 需等于 preset id 才能被 Host 运行期命中）。
+新配置不需要这一行。
 
 ## 配置界面
 
@@ -72,7 +73,7 @@ tools_set    { tool, enabled }        单个工具，仅在来源为「单选」
              { source, mode }         整组：all / none / inherit
 ```
 
-它们注册在 preset 作用域，因此**和普通工具一样受 deny 管**——想让 Agent 不能改工具，把 `tools_set` 写进 `deny` 就行，不需要第二套权限系统。只留 `tools_list` 就是“只能看不能改”。
+它们注册在 profile 平面（全局工具），因此**和普通工具一样受 deny 管**——想让 Agent 不能改工具，把 `tools_set` 写进 `deny` 就行，不需要第二套权限系统。只留 `tools_list` 就是“只能看不能改”。
 
 `tools_set` 的改动写进 `rules.json`，永久生效且对所有会话可见。
 
@@ -97,7 +98,9 @@ tools_set    { tool, enabled }        单个工具，仅在来源为「单选」
 
 ```
 index.js         Host 服务 tuning-registry + 配置界面的 HTTP 端点
-preset.js        preset 侧：施加掩码、注册管理工具、生成说明段落
+rules.js         纯规则函数：规则归一化、glob、掩码计算
+runtime.js       Host 运行期：按 preset id 施加掩码、技能影子、说明段落、管理工具
+preset.js        旧版兼容壳：prompt 段落 + 旧内联规则默认值（新配置不需要）
 client.js        浏览器侧：插件页里的「注入筛选」标签
 owners.js        归属解析（共用于 Host 与 preset 侧）
 owners-scan.js   静态扫描已安装的包，推导 工具 → 包 映射

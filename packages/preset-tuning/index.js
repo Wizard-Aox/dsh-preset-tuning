@@ -32,6 +32,9 @@ import { dirname, join, resolve } from 'node:path'
 import { defaultRoots, scanOwners } from './owners-scan.js'
 // 归属逻辑与 preset.js 共用一份：配置界面按它分组，运行期按它做「来源级三态」。
 import { UNCLASSIFIED, buildExact, classify, loadOwners } from './owners.js'
+// 规则相关的纯函数与运行期（runtime.js）共用一份。
+import { globToRegExp } from './rules.js'
+import { installTuningRuntime } from './runtime.js'
 
 /** 自动补扫的最小间隔，避免每次打开页面都全盘扫描。 */
 const SCAN_COOLDOWN_MS = 60_000
@@ -69,21 +72,6 @@ const OWNERS_FILE = join(DATA_DIR, 'owners.json')
 /** 静态扫描生成的「工具 → 组」映射，由 tools/gen-owners.mjs 或自动补扫产出。 */
 const GENERATED_FILE = join(DATA_DIR, 'owners.generated.json')
 const STATE_FILE = join(DATA_DIR, 'state.json')
-
-/**
- * 把 glob 模式编译成正则。只支持 `*` 和 `?`，与预设插件里的实现保持一致。
- * @param {string} pattern - 例如 `mcp__notion__*`。
- * @returns {RegExp} 锚定到整串的正则。
- */
-function globToRegExp(pattern) {
-  let source = '^'
-  for (const char of pattern) {
-    if (char === '*') source += '.*'
-    else if (char === '?') source += '.'
-    else source += char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  }
-  return new RegExp(`${source}$`)
-}
 
 /** 读一份 JSON 文件；失败返回 undefined 并交给调用方决定怎么记录。 */
 function readJson(url) {
@@ -126,6 +114,27 @@ function apply(ctx, rawConfig) {
   const listeners = new Map()
   /** @type {Map<string, () => string[]>} key → 上报工具清单的回调 */
   const inventories = new Map()
+  /** @type {Map<string, object>} key → 内联默认规则（rules.json 缺该键时兜底） */
+  const defaults = new Map()
+  /** @type {Set<(key: string) => void>} 任何键的规则变化观察者 */
+  const ruleWatchers = new Set()
+  /** @type {null | { collectInventory: (key: string) => Promise<object | undefined> }} */
+  let runtime = null
+
+  /** 某个键当前生效的规则：rules.json 优先，缺省回退到内联默认值。 */
+  function effectiveRules(key) {
+    return rules.get(key) ?? defaults.get(key)
+  }
+
+  /** 取某个键的清单提供者：显式声明的优先，否则用 Host 运行期。 */
+  function providerFor(key) {
+    const direct = inventories.get(key)
+    if (direct !== undefined) return direct
+    if (runtime !== null && typeof runtime.collectInventory === 'function') {
+      return () => runtime.collectInventory(key)
+    }
+    return undefined
+  }
 
   /** 重新加载规则文件。失败时保留上一次成功的内容。 */
   function reload() {
@@ -157,14 +166,22 @@ function apply(ctx, rawConfig) {
 
   /** 把某个键的当前规则推给它的订阅者。 */
   function notify(key) {
+    const value = effectiveRules(key)
     const set = listeners.get(key)
-    if (set === undefined || set.size === 0) return
-    const value = rules.get(key)
-    for (const handler of [...set]) {
+    if (set !== undefined) {
+      for (const handler of [...set]) {
+        try {
+          handler(value)
+        } catch (error) {
+          ctx.logger.warn(`tuning-registry: 订阅者处理 "${key}" 时失败：${String(error)}`)
+        }
+      }
+    }
+    for (const watcher of [...ruleWatchers]) {
       try {
-        handler(value)
+        watcher(key)
       } catch (error) {
-        ctx.logger.warn(`tuning-registry: 订阅者处理 "${key}" 时失败：${String(error)}`)
+        ctx.logger.warn(`tuning-registry: 规则观察者处理 "${key}" 时失败：${String(error)}`)
       }
     }
   }
@@ -217,7 +234,10 @@ function apply(ctx, rawConfig) {
 
   try {
     const watcher = watch(rulesFile, { persistent: false }, () => {
-      if (reload()) for (const key of [...listeners.keys()]) notify(key)
+      const before = new Set(rules.keys())
+      if (!reload()) return
+      const affected = new Set([...before, ...rules.keys(), ...listeners.keys(), ...defaults.keys()])
+      for (const key of affected) notify(key)
     })
     watcher.on('error', (error) => {
       ctx.logger.warn(`tuning-registry: 监听规则文件失败，改动需重启才生效：${String(error)}`)
@@ -235,13 +255,52 @@ function apply(ctx, rawConfig) {
      * @returns {object | undefined} 规则，未配置时为 undefined。
      */
     getRules(key) {
-      const value = rules.get(key)
+      const value = effectiveRules(key)
       return value === undefined ? undefined : structuredClone(value)
     },
 
     /** 当前所有已配置的规则键。 */
     keys() {
-      return [...rules.keys()]
+      return [...new Set([...rules.keys(), ...defaults.keys()])]
+    },
+
+    /**
+     * 观察任何键的规则变化（setRules / 文件重载 / 内联默认值变化）。
+     * @param {(key: string) => void} handler - 收到发生变化的键。
+     * @returns {() => void} 取消观察。
+     */
+    watch(handler) {
+      if (typeof handler !== 'function') {
+        throw new TypeError('tuning-registry: watch() 的 handler 必须是函数')
+      }
+      ruleWatchers.add(handler)
+      return () => ruleWatchers.delete(handler)
+    },
+
+    /**
+     * 注册某个键的内联默认规则（旧 preset 行的兼容路径）。
+     * 不落盘；rules.json 里存在同名键时以后者为准。
+     * @param {string} key - 规则键。
+     * @param {object | undefined} value - 规则对象；undefined 表示撤销默认值。
+     * @returns {() => void} 撤销注册。
+     */
+    registerDefaults(key, value) {
+      if (typeof key !== 'string' || key.length === 0) {
+        throw new TypeError('tuning-registry: registerDefaults() 的 key 必须是非空字符串')
+      }
+      if (value !== undefined && (value === null || typeof value !== 'object' || Array.isArray(value))) {
+        throw new TypeError('tuning-registry: registerDefaults() 的规则必须是对象或 undefined')
+      }
+      const stored = value === undefined ? undefined : structuredClone(value)
+      if (stored === undefined) defaults.delete(key)
+      else defaults.set(key, stored)
+      notify(key)
+      return () => {
+        if (stored !== undefined && defaults.get(key) === stored) {
+          defaults.delete(key)
+          notify(key)
+        }
+      }
     },
 
     /**
@@ -336,7 +395,7 @@ function apply(ctx, rawConfig) {
      * @returns {object} 报表对象。
      */
     async listPresetTools(key) {
-      const provider = inventories.get(key)
+      const provider = providerFor(key)
       if (provider === undefined) {
         return { key, available: false, reason: '该预设尚未上报工具清单（需要一个活跃会话来读取）' }
       }
@@ -346,6 +405,9 @@ function apply(ctx, rawConfig) {
         raw = await provider()
       } catch (error) {
         return { key, available: false, reason: `读取清单失败：${String(error)}` }
+      }
+      if (raw === undefined || raw === null) {
+        return { key, available: false, reason: '读不到该预设的工具清单（预设不存在，或它的作用域不可用）' }
       }
       // 兼容两种形状：数组（只有工具）或 { tools, skills }
       const current = Array.isArray(raw) ? raw : raw?.tools ?? []
@@ -493,9 +555,10 @@ function apply(ctx, rawConfig) {
      * 基线侧只存结果、不重算规则。老版本上报没有这个字段时不动 approved。
      */
     async acknowledge(key) {
-      const provider = inventories.get(key)
+      const provider = providerFor(key)
       if (provider === undefined) throw new Error(`tuning-registry: "${key}" 尚未上报清单`)
       const raw = await provider()
+      if (raw === undefined || raw === null) throw new Error(`tuning-registry: 读不到 "${key}" 的工具清单`)
       const tools = Array.isArray(raw) ? raw : raw?.tools ?? []
       const skills = Array.isArray(raw) ? [] : (raw?.skills ?? []).map((skill) => skill.name)
       const enabled = Array.isArray(raw?.enabled) ? raw.enabled : undefined
@@ -583,7 +646,7 @@ function apply(ctx, rawConfig) {
         set = new Set(previous.approved)
       } else {
         set = new Set()
-        const provider = inventories.get(key)
+        const provider = providerFor(key)
         if (provider !== undefined) {
           try {
             const raw = await provider()
@@ -605,6 +668,24 @@ function apply(ctx, rawConfig) {
   ctx.logger.info(
     `tuning-registry: 服务已提供（规则 ${rulesFile}，归属 ${OWNERS_FILE}，基线 ${STATE_FILE}）`,
   )
+
+  // ── Host 平面的运行期：按 agent 的 preset id 统一施加调优 ────────────────
+  // 不要求在 preset 的 plugins 里挂任何行；系统内置 preset 也一样受管。
+  runtime = installTuningRuntime({ ctx, service })
+
+  /** 供界面列出的 preset id 集合（来自 agentPresets 注册表）。 */
+  const listPresetIds = async () => {
+    try {
+      const presets = ctx.get('agentPresets')
+      if (presets !== undefined && typeof presets.list === 'function') {
+        const rows = await presets.list()
+        return rows.map((row) => row.id).filter((id) => typeof id === 'string' && id.length > 0)
+      }
+    } catch (error) {
+      ctx.logger.warn(`dsh-preset-tuning: 读取 preset 列表失败：${String(error)}`)
+    }
+    return []
+  }
 
   // ── 配置界面的 HTTP 端点 ──────────────────────────────────────────────────
   // 客户端半侧（client.js）需要读服务、写规则、改基线。浏览器摸不到 Host 服务，
@@ -634,7 +715,7 @@ function apply(ctx, rawConfig) {
             return tuningRespond(failEnvelope('tuning/bad-request', '请求体必须是 JSON'))
           }
           try {
-            return tuningRespond(await dispatchTuning(service, body?.endpoint, body?.payload ?? {}))
+            return tuningRespond(await dispatchTuning(service, body?.endpoint, body?.payload ?? {}, listPresetIds))
           } catch (error) {
             return tuningRespond(failEnvelope('tuning/failed', String(error)))
           }
@@ -674,10 +755,14 @@ function requireKey(payload) {
  * @param {string} endpoint - 端点名。
  * @param {object} payload - 请求参数。
  */
-async function dispatchTuning(registry, endpoint, payload) {
+async function dispatchTuning(registry, endpoint, payload, listPresetIds) {
   switch (endpoint) {
-    case 'keys':
-      return { ok: true, value: { keys: registry.keys() } }
+    case 'keys': {
+      // 规则键 + agent preset 注册表里的全部 preset id：系统内置 preset（standard /
+      // chat / ptc / minimal / cordis）没有规则也必须出现在界面的选择列表里。
+      const presetIds = typeof listPresetIds === 'function' ? await listPresetIds() : []
+      return { ok: true, value: { keys: [...new Set([...registry.keys(), ...presetIds])] } }
+    }
 
     case 'state': {
       const key = requireKey(payload)
