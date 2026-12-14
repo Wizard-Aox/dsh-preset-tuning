@@ -239,14 +239,26 @@ function normalizeConfig(raw) {
 /**
  * 取得一个 agent 当前能看到的全部工具名（遮蔽前）。
  *
- * 优先用 `view(agent).knownNames`——它包含全局与祖先作用域的全部注册；
- * 拿不到时退回到 `schemas(agent)`（官方声明的方法，但只给可见集）。
+ * DSH 0.3.0 起 `view(scope)` 和 `schemas(scope)` 都已移除。
+ * 新接口 `names(scope)` 返回 `{ restrictable: Set, known: Set }`——
+ * `known` = 继承层（全局 + 祖先作用域）∪ 自身作用域，正是遮蔽前的全集。
+ * 旧的两个分支留作 0.2.x 兼容。
  *
  * @param {object} tools - 工具注册表服务。
  * @param {object} agent - 作用域键（agent 对象本身）。
  * @returns {string[]} 工具名列表。
  */
 function knownToolNames(tools, agent) {
+  try {
+    if (typeof tools.names === 'function') {
+      const result = tools.names(agent)
+      if (result !== undefined && result !== null && result.known !== undefined) {
+        return [...result.known]
+      }
+    }
+  } catch {
+    // 新接口不可用时继续尝试旧接口。
+  }
   try {
     if (typeof tools.view === 'function') {
       const view = tools.view(agent)
