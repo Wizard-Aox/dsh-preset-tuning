@@ -711,9 +711,11 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
-        ctx.slots.inject('settings.plugins.tab', () =>
+        // DSH 0.3.0 起设置页重构：旧槽位 `settings.plugins.tab` 已不存在。
+        // 插件页的标签统一走 `plugins.tab`（官方的「发现」标签也注册在这里）。
+        ctx.slots.inject('plugins.tab', () =>
           ctx.slots.register(
-            { name: 'settings.plugins.tab', id: 'tuning', order: 30, label: '注入筛选' },
+            { name: 'plugins.tab', id: 'tuning', order: 30, label: '注入筛选' },
             TuningPage,
           ),
         )

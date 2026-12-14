@@ -43,7 +43,7 @@ dsh-preset-tuning/
 │   └─ preset-tuning/          一个包，三个面
 │       ├─ preset.js           preset 平面的工具掩码、技能影子、提示词段
 │       ├─ index.js            profile 平面：Host 服务 + POST /api/tuning
-│       ├─ client.js           浏览器半侧：设置 → 内置插件 → 注入筛选
+│       ├─ client.js           浏览器半侧：插件 → 注入筛选
 │       ├─ owners.js           归属逻辑（界面分组与运行期掩码共用）
 │       ├─ owners-scan.js      静态扫描安装目录，推导「工具 → 归属组」
 │       └─ ARCHITECTURE.md     内部设计细则
@@ -85,7 +85,7 @@ preset 的插件列表里加：
 > 为什么不能自动：profile 平面的插件不在 agents 作用域里，收不到 `agent/created`。
 > 想按 agent 施加限制，就必须挂在那个 preset 内部。
 
-改完重启 DSH。之后打开 **设置 → 内置插件 → 注入筛选**。
+改完重启 DSH。之后打开 **插件 → 注入筛选**。
 
 ## 配置
 

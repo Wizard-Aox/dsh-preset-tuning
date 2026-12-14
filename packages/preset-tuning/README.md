@@ -58,7 +58,7 @@ dsh plugin --profile web add dsh-preset-tuning
 
 ## 配置界面
 
- **设置 → 内置插件 → 注入筛选** 
+**插件 → 注入筛选**
 可以按来源分组查看工具、逐个开关、整组三态切换。
 界面写的也是同一份 `rules.json`，改完不用重启。
 
@@ -98,7 +98,7 @@ tools_set    { tool, enabled }        单个工具，仅在来源为「单选」
 ```
 index.js         Host 服务 tuning-registry + 配置界面的 HTTP 端点
 preset.js        preset 侧：施加掩码、注册管理工具、生成说明段落
-client.js        浏览器侧：设置里的「注入筛选」页
+client.js        浏览器侧：插件页里的「注入筛选」标签
 owners.js        归属解析（共用于 Host 与 preset 侧）
 owners-scan.js   静态扫描已安装的包，推导 工具 → 包 映射
 ```
