@@ -1,4 +1,4 @@
-﻿{
+{
   "name": "dsh-preset-tuning",
   "version": "0.4.1",
   "description": "按 preset 过滤工具、隐藏技能，并提供 Web 配置界面与让 Agent 自查自管工具的能力",
