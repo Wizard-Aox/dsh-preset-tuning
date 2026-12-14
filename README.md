@@ -1,6 +1,7 @@
 # dsh-preset-tuning
 
 * 提供基于单个preset为单位的工具管理UI界面
+  * UI入口：插件——注入筛选
 * 提供两个Agent使用的skill和tools管理工具
 
 
