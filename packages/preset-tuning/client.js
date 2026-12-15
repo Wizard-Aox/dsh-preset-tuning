@@ -160,7 +160,10 @@ window.__ModuleLoader__.load({
         background: T.bg1,
         padding: '4px 12px',
       },
-      groupAlert: { borderColor: T.error },
+      // 注意：内联样式里统一用 border 简写，不要和 borderColor 长写混用。
+      // 混用时 React 切回状态会清掉 borderColor 长写，border 简写不会重设，
+      // border-color 就退回 currentColor（文字色）——看起来像高亮没消失。
+      groupAlert: { border: `1px solid ${T.error}` },
       summary: {
         cursor: 'pointer',
         fontWeight: 600,
@@ -192,8 +195,11 @@ window.__ModuleLoader__.load({
       dim: { fontSize: 12, color: T.label2 },
       seg: { display: 'flex', gap: 6, flexWrap: 'wrap' },
       segBtn: {
-        font: 'inherit',
+        // 同样别用 font 简写 + 单独改 fontWeight：简写会被 React 展开成
+        // 长写属性，之后清除 fontWeight 就回不到 font 里写的值。
+        fontFamily: 'inherit',
         fontSize: 13,
+        fontWeight: 400,
         padding: '5px 14px',
         borderRadius: 7,
         border: `1px solid ${T.border}`,
@@ -202,7 +208,7 @@ window.__ModuleLoader__.load({
         cursor: 'pointer',
       },
       segActive: {
-        borderColor: T.brand,
+        border: `1px solid ${T.brand}`,
         color: T.label,
         fontWeight: 600,
       },
@@ -241,8 +247,8 @@ window.__ModuleLoader__.load({
         borderRadius: 1,
         background: T.label,
       },
-      sourceOn: { borderColor: T.brand, color: T.brand, fontWeight: 700 },
-      sourceOff: { borderColor: T.border2, background: T.bg2 },
+      sourceOn: { border: `1px solid ${T.brand}`, color: T.brand, fontWeight: 700 },
+      sourceOff: { border: `1px solid ${T.border2}`, background: T.bg2 },
       rowDimmed: { opacity: 0.45 },
     }
 
@@ -600,7 +606,7 @@ window.__ModuleLoader__.load({
                     key: group.id,
                     style:
                       dragId !== null && dragId !== group.id
-                        ? { ...S.group, borderStyle: 'dashed', borderColor: T.brand }
+                      ? { ...S.group, border: `1px dashed ${T.brand}` }
                         : S.group,
                     onDragOver: (event) => event.preventDefault(),
                     onDrop: (event) => {
@@ -649,7 +655,7 @@ window.__ModuleLoader__.load({
             key: group.id,
             style:
               dragId !== null && dragId !== group.id
-                ? { ...S.group, borderStyle: 'dashed', borderColor: T.brand }
+                ? { ...S.group, border: `1px dashed ${T.brand}` }
                 : S.group,
             onDragOver: (event) => event.preventDefault(),
             onDrop: (event) => {
