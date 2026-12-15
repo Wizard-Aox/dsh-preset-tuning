@@ -31,7 +31,8 @@ preset 平面 · 可选（0.5.0 起不再需要）
 
 > 技能隐藏
 
-- `skills.deny` 在 preset 层注册同名影子，指定技能对本 preset 不可见
+- `skills.deny` 在 agent 作用域注册同名影子，指定技能只对该 preset 的会话不可见
+- `skills.sources` 技能组级三态：整组启用 / 整组隐藏 / 按技能逐个算
 
 被隐藏的工具真的从模型可见的工具清单里消失，不只是提示它别用。
 
@@ -104,7 +105,10 @@ tuning-registry   → dsh-preset-tuning（Host 服务 + 端点 + 页面）
       "allow": [],                                  // 白名单，优先于 deny
       "except": []                                  // deny 里的例外
     },
-    "skills": { "deny": ["archify"] }               // 按名字隐藏技能
+    "skills": {
+      "deny": ["archify"],                          // 按名字隐藏技能
+      "sources": { "@tt-a1i/archify-dsh": "off" }   // 组级三态（键是技能所属包/provider）
+    }
   }
 }
 ```

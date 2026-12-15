@@ -38,10 +38,10 @@ import { UNCLASSIFIED, buildExact, classify, loadOwners } from './owners.js'
 import {
   DEFAULT_SECTION_ORDER,
   NOTICE_SECTION,
-  asStringArray,
   compileRules,
   computeToolPlan,
   knownToolNames,
+  normalizeSkills,
   normalizeTools,
   packageFromPath,
 } from './rules.js'
@@ -142,7 +142,7 @@ export function installTuningRuntime({ ctx, service }) {
   /**
    * 读取并归一化某个 preset id 的规则。
    * @param {string} key - preset id。
-   * @returns {{tools: object, skills: {deny: string[]}}} 归一化后的规则。
+   * @returns {{tools: object, skills: {deny: string[], sources: Record<string, 'on'|'off'>}}} 归一化后的规则。
    */
   function rulesFor(key) {
     let raw
@@ -155,13 +155,13 @@ export function installTuningRuntime({ ctx, service }) {
     try {
       return {
         tools: normalizeTools(raw?.tools, `rules["${key}"].tools`),
-        skills: { deny: asStringArray(raw?.skills?.deny, `rules["${key}"].skills.deny`) },
+        skills: normalizeSkills(raw?.skills, `rules["${key}"].skills`),
       }
     } catch (error) {
       warn(`规则 "${key}" 无效，已按空规则处理：${String(error)}`)
       return {
         tools: normalizeTools(undefined, 'rules.tools'),
-        skills: { deny: [] },
+        skills: normalizeSkills(undefined, 'rules.skills'),
       }
     }
   }
@@ -199,19 +199,25 @@ export function installTuningRuntime({ ctx, service }) {
   }
 
   /**
-   * 撤销一个 agent 身上的旧效果（工具掩码 + 技能影子）。
+   * 撤销一个 agent 身上的旧工具掩码。
    * @param {object} entry - agent 条目。
    */
-  function disposeEntryEffects(entry) {
-    if (entry.disposeMask !== undefined) {
-      const dispose = entry.disposeMask
-      entry.disposeMask = undefined
-      try {
-        dispose()
-      } catch (error) {
-        warn(`撤销旧掩码失败：${String(error)}`)
-      }
+  function disposeMask(entry) {
+    if (entry.disposeMask === undefined) return
+    const dispose = entry.disposeMask
+    entry.disposeMask = undefined
+    try {
+      dispose()
+    } catch (error) {
+      warn(`撤销旧掩码失败：${String(error)}`)
     }
+  }
+
+  /**
+   * 撤销一个 agent 身上的旧技能影子。
+   * @param {object} entry - agent 条目。
+   */
+  function disposeSkillShadows(entry) {
     const disposers = entry.disposeSkills
     entry.disposeSkills = []
     for (const dispose of disposers) {
@@ -221,6 +227,15 @@ export function installTuningRuntime({ ctx, service }) {
         // 已失效的撤销函数忽略。
       }
     }
+  }
+
+  /**
+   * 撤销一个 agent 身上的全部旧效果（工具掩码 + 技能影子）。
+   * @param {object} entry - agent 条目。
+   */
+  function disposeEntryEffects(entry) {
+    disposeMask(entry)
+    disposeSkillShadows(entry)
   }
 
   /**
@@ -250,11 +265,167 @@ export function installTuningRuntime({ ctx, service }) {
   }
 
   /**
-   * 为一个 agent 重新计算并施加全部调优效果。
+   * 计算一个技能的组 id（与 index.js 里 skillGroups 的分组口径一致）。
+   * @param {object} skill - 技能清单条目（真身）。
+   * @returns {string} 组 id。
+   */
+  function skillGroupOf(skill) {
+    return String(packageFromPath(skill.path) ?? skill.provider ?? 'unknown')
+  }
+
+  /**
+   * 按当前规则计算某个 agent 里应被隐藏的技能名。
+   *
+   * 组级三态优先：'off' 整组隐藏、'on' 整组放出；缺省按逐个技能的 deny 名单算。
+   * 注意用全局层的真身找技能组——生效清单里被隐藏的技能会读成我们注册的影子
+   * （source: runtime、没有 path/provider），不能拿它来分组。
+   *
+   * @param {object[]} effective - 该 agent 的生效清单。
+   * @param {object[]} global - 全局层清单。
+   * @param {object} skillRules - 归一化后的 skills 规则。
+   * @returns {string[]} 要注册影子的技能名。
+   */
+  function hiddenSkillNames(effective, global, skillRules) {
+    const originals = new Map(global.map((item) => [item.name, item]))
+    const groupOf = new Map()
+    for (const item of effective) {
+      const real = item.source === 'runtime' ? originals.get(item.name) ?? item : item
+      groupOf.set(item.name, skillGroupOf(real))
+    }
+    const deny = new Set(skillRules.deny)
+    const sources = skillRules.sources ?? {}
+    const candidateNames = new Set([...groupOf.keys(), ...deny])
+    const hidden = []
+    for (const name of candidateNames) {
+      const groupId = groupOf.get(name)
+      const state = groupId === undefined ? undefined : sources[groupId]
+      if (state === 'off') hidden.push(name)
+      else if (state === 'on') continue
+      else if (deny.has(name)) hidden.push(name)
+    }
+    return hidden
+  }
+
+  /**
+   * 异步刷新一个 agent 的技能影子。
+   *
+   * 工具规则只需要名字就能匹配；技能组级开关则要先读技能清单，才知道组里有
+   * 哪些技能——所以这一步是异步的，并用 skillGeneration 丢弃过期结果。
    *
    * @param {object} agent - 目标 agent。
+   * @param {object} entry - agent 条目。
+   * @param {string} key - preset id。
+   * @param {object} rules - 归一化后的规则。
+   * @param {number} generation - 本次刷新的代号。
    */
-  function applyAgent(agent) {
+  async function applySkillShadows(agent, entry, key, rules, generation) {
+    let skills
+    try {
+      skills = agent.ctx.get?.('skills')
+    } catch {
+      skills = undefined
+    }
+    if (skills === undefined || typeof skills.list !== 'function' || typeof skills.register !== 'function') {
+      if (rules.skills.deny.length > 0 || Object.keys(rules.skills.sources ?? {}).length > 0) {
+        warn('找不到 skills 服务，技能隐藏规则未生效')
+      }
+      return
+    }
+    let effective
+    let global
+    try {
+      ;[effective, global] = await Promise.all([skills.list({ scope: agent }), skills.list({})])
+    } catch (error) {
+      warn(`读取技能清单失败，技能隐藏规则未更新：${String(error)}`)
+      return
+    }
+    // 异步等待期间规则可能又变了，或 agent 已销毁——丢弃过期结果。
+    if (agents.get(agent) !== entry || entry.skillGeneration !== generation) return
+
+    const hiddenNames = hiddenSkillNames(effective, global, rules.skills)
+    // 先撤掉旧影子再注册新影子：同一作用域下同名 runtime 技能先到先得，
+    // 旧的还在时新注册会被忽略并打警告。
+    disposeSkillShadows(entry)
+    for (const skillName of hiddenNames) {
+      try {
+        entry.disposeSkills.push(
+          skills.register({
+            name: skillName,
+            description: '（本 preset 中已隐藏）',
+            content: `该技能在 preset "${key}" 中被隐藏。`,
+            source: 'runtime',
+            invocation: { modelInvocable: false, userInvocable: false },
+          }),
+        )
+      } catch (error) {
+        warn(`注册技能影子 "${skillName}" 失败：${String(error)}`)
+      }
+    }
+  }
+
+  /**
+   * 同步部分：工具过滤掩码。
+   * @param {object} agent - 目标 agent。
+   * @param {object} scoped - agent 的作用域上下文。
+   * @param {object} entry - agent 条目。
+   * @param {string} key - preset id。
+   * @param {object} rules - 归一化后的规则。
+   */
+  function applyToolMask(agent, scoped, entry, key, rules) {
+    let tools
+    try {
+      tools = scoped.get?.('tools')
+    } catch {
+      tools = undefined
+    }
+    if (tools === undefined) {
+      warn('找不到 tools 服务，跳过工具过滤')
+      return
+    }
+    const known = knownToolNames(tools, agent)
+    if (known.length === 0) {
+      entry.known = []
+      entry.hidden = []
+      entry.enabled = []
+      const hasRules = rules.tools.deny.length > 0 || rules.tools.allow.length > 0 || rules.tools.except.length > 0
+      if (hasRules) warn('读不到工具清单，跳过工具过滤（配置未生效）')
+      return
+    }
+
+    const plan = planFor(key, known)
+    entry.known = known
+    entry.hidden = plan.hidden
+    const hiddenSet = new Set(plan.hidden)
+    entry.enabled = known.filter((toolName) => !hiddenSet.has(toolName))
+
+    if (plan.filter.deny === undefined && plan.filter.allow === undefined) {
+      ctx.logger.debug?.(`dsh-preset-tuning: preset "${key}" 没有需要改动的工具`)
+      return
+    }
+
+    const summary =
+      `隐藏 ${plan.filter.deny?.length ?? 0} 个工具` +
+      `${plan.filter.allow === undefined ? '' : `，只保留 ${plan.filter.allow.length} 个`}`
+
+    if (plan.rules.tools.dryRun) {
+      ctx.logger.info(`dsh-preset-tuning: [dryRun] 将${summary}（preset "${key}"，agent ${agent.id ?? '?'}）`)
+      return
+    }
+
+    entry.disposeMask = tools.restrict(plan.filter)
+    ctx.logger.info(`dsh-preset-tuning: 已${summary}（preset "${key}"，agent ${agent.id ?? '?'}）`)
+  }
+
+  /**
+   * 为一个 agent 重新计算并施加全部调优效果。
+   *
+   * 工具掩码同步施加；技能影子需要先读技能清单，所以异步完成后才 resolve。
+   * agent/created 的监听器会返回这个 Promise，让会话创建等到影子就位。
+   *
+   * @param {object} agent - 目标 agent。
+   * @returns {Promise<void>}
+   */
+  async function applyAgent(agent) {
     try {
       const scoped = agent?.ctx
       if (scoped === undefined) {
@@ -274,7 +445,15 @@ export function installTuningRuntime({ ctx, service }) {
 
       let entry = previous
       if (entry === undefined) {
-        entry = { key, known: [], hidden: [], enabled: [], disposeMask: undefined, disposeSkills: [] }
+        entry = {
+          key,
+          known: [],
+          hidden: [],
+          enabled: [],
+          disposeMask: undefined,
+          disposeSkills: [],
+          skillGeneration: 0,
+        }
         agents.set(agent, entry)
       } else if (entry.key !== key) {
         disposeEntryEffects(entry)
@@ -284,86 +463,16 @@ export function installTuningRuntime({ ctx, service }) {
         entry.hidden = []
         entry.enabled = []
       } else {
-        disposeEntryEffects(entry)
+        disposeMask(entry)
       }
       addToKey(key, agent)
 
       const rules = rulesFor(key)
+      entry.skillGeneration += 1
+      const generation = entry.skillGeneration
 
-      // ── 技能影子 ──────────────────────────────────────────────────────────
-      // 技能注册表没有排除接口，只有分层遮蔽：在 agent 自己的作用域里注册一个
-      // 同名「影子」，调用策略全关。agent 作用域比 preset 更近，只对这个会话生效。
-      if (rules.skills.deny.length > 0) {
-        let skills
-        try {
-          skills = scoped.get?.('skills')
-        } catch {
-          skills = undefined
-        }
-        if (skills === undefined || typeof skills.register !== 'function') {
-          warn('找不到 skills 服务，技能隐藏规则未生效')
-        } else {
-          for (const skillName of rules.skills.deny) {
-            try {
-              entry.disposeSkills.push(
-                skills.register({
-                  name: skillName,
-                  description: '（本 preset 中已隐藏）',
-                  content: `该技能在 preset "${key}" 中被隐藏。`,
-                  source: 'runtime',
-                  invocation: { modelInvocable: false, userInvocable: false },
-                }),
-              )
-            } catch (error) {
-              warn(`注册技能影子 "${skillName}" 失败：${String(error)}`)
-            }
-          }
-        }
-      }
-
-      // ── 工具过滤 ──────────────────────────────────────────────────────────
-      let tools
-      try {
-        tools = scoped.get?.('tools')
-      } catch {
-        tools = undefined
-      }
-      if (tools === undefined) {
-        warn('找不到 tools 服务，跳过工具过滤')
-        return
-      }
-      const known = knownToolNames(tools, agent)
-      if (known.length === 0) {
-        entry.known = []
-        entry.hidden = []
-        entry.enabled = []
-        const hasRules = rules.tools.deny.length > 0 || rules.tools.allow.length > 0 || rules.tools.except.length > 0
-        if (hasRules) warn('读不到工具清单，跳过工具过滤（配置未生效）')
-        return
-      }
-
-      const plan = planFor(key, known)
-      entry.known = known
-      entry.hidden = plan.hidden
-      const hiddenSet = new Set(plan.hidden)
-      entry.enabled = known.filter((toolName) => !hiddenSet.has(toolName))
-
-      if (plan.filter.deny === undefined && plan.filter.allow === undefined) {
-        ctx.logger.debug?.(`dsh-preset-tuning: preset "${key}" 没有需要改动的工具`)
-        return
-      }
-
-      const summary =
-        `隐藏 ${plan.filter.deny?.length ?? 0} 个工具` +
-        `${plan.filter.allow === undefined ? '' : `，只保留 ${plan.filter.allow.length} 个`}`
-
-      if (plan.rules.tools.dryRun) {
-        ctx.logger.info(`dsh-preset-tuning: [dryRun] 将${summary}（preset "${key}"，agent ${agent.id ?? '?'}）`)
-        return
-      }
-
-      entry.disposeMask = tools.restrict(plan.filter)
-      ctx.logger.info(`dsh-preset-tuning: 已${summary}（preset "${key}"，agent ${agent.id ?? '?'}）`)
+      applyToolMask(agent, scoped, entry, key, rules)
+      await applySkillShadows(agent, entry, key, rules, generation)
     } catch (error) {
       warn(`应用规则失败，已跳过：${String(error)}`)
     }
@@ -522,9 +631,8 @@ export function installTuningRuntime({ ctx, service }) {
 
   // ── 事件接线 ────────────────────────────────────────────────────────────────
 
-  ctx.on('agent/created', (payload) => {
-    applyAgent(payload?.agent)
-  })
+  // 返回 Promise：agent/created 是 serial 事件，会话创建会等技能影子就位。
+  ctx.on('agent/created', (payload) => applyAgent(payload?.agent))
 
   ctx.on('agent/disposed', (payload) => {
     forgetAgent(payload?.agent)

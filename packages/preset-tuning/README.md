@@ -24,6 +24,7 @@ dsh plugin --profile web add dsh-preset-tuning
 
 > 技能隐藏
 - skills.deny  在 agent 作用域注册同名影子，指定技能只对该 preset 的会话不可见
+- skills.sources 技能组级三态：整组启用 / 整组隐藏 / 按技能逐个算（组按技能所属包分）
 
 ```
 
@@ -47,7 +48,10 @@ preset 都会出现在「注入筛选」页面的 preset 选择中。
       "except": ["pwsh"],
       "sources": { "mcp:rea": "off" }
     },
-    "skills": { "deny": ["archify"] }
+    "skills": {
+      "deny": ["archify"],
+      "sources": { "@tt-a1i/archify-dsh": "off" }
+    }
   }
 }
 ```

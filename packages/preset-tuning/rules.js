@@ -102,6 +102,28 @@ export function normalizeTools(raw, label) {
 }
 
 /**
+ * 归一化「技能规则」：逐个技能的 deny 名单 + 按组的来源级三态。
+ *
+ * `sources` 的键是技能组的 id（与界面里的 skillGroups[].id 一致：技能的包名，
+ * 推不出来时是 provider）。值同 tools.sources：'on' 整组放出、'off' 整组隐藏；
+ * 没有这一条就是常规（按 deny 逐个算）。
+ *
+ * @param {unknown} raw - `{ deny, sources }` 的原始形状。
+ * @param {string} label - 报错时用的字段前缀。
+ * @returns {{deny: string[], sources: Record<string, 'on'|'off'>}}
+ */
+export function normalizeSkills(raw, label) {
+  const value = raw ?? {}
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError(`dsh-preset-tuning: ${label} 必须是对象`)
+  }
+  return {
+    deny: asStringArray(value.deny, `${label}.deny`),
+    sources: normalizeSources(value.sources, `${label}.sources`),
+  }
+}
+
+/**
  * 把一组 glob 规则编译成匹配器。
  * @param {object} rules - 归一化后的工具规则。
  * @returns {{deny: RegExp[], allow: RegExp[], except: RegExp[]}} 编译结果。

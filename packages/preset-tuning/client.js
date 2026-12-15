@@ -101,6 +101,35 @@ window.__ModuleLoader__.load({
       return { ...base, tools: next }
     }
 
+    /** 技能组的来源级三态：'inherit'（常规）| 'on' | 'off'。 */
+    function skillSourceStateOf(rules, groupId) {
+      const value = rules?.skills?.sources?.[groupId]
+      return value === 'on' || value === 'off' ? value : 'inherit'
+    }
+
+    /** 技能最终是否隐藏：组级三态优先，缺省按 skills.deny 逐个算。 */
+    function effectiveSkillHidden(skillName, groupId, rules) {
+      const state = skillSourceStateOf(rules, groupId)
+      if (state === 'off') return true
+      if (state === 'on') return false
+      return (rules?.skills?.deny ?? []).includes(skillName)
+    }
+
+    /**
+     * 点一下技能组的方块开关，得到新的 rules。
+     * 只改 skills.sources 这一项，skills.deny 原样保留——切回常规时逐个技能的
+     * 记忆还在。和 tools.sources 是同一套三态语义。
+     */
+    function withSkillSourceCycled(rules, groupId) {
+      const base = rules ?? {}
+      const skills = { deny: [], ...(base.skills ?? {}) }
+      const sources = { ...(skills.sources ?? {}) }
+      const next = NEXT_SOURCE_STATE[skillSourceStateOf(rules, groupId)]
+      if (next === 'inherit') delete sources[groupId]
+      else sources[groupId] = next
+      return { ...base, skills: { ...skills, sources } }
+    }
+
     // ── 主题 token（真实名单，不要自造）──────────────────────────────────
     const T = {
       label: 'var(--dsw-alias-label-primary)',
@@ -378,6 +407,22 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /** 循环切换某个技能组的三态：常规 → 全部启用 → 全部禁用 → 常规。 */
+      const onCycleSkillSource = async (groupId, event) => {
+        if (state === null) return
+        event.preventDefault()
+        event.stopPropagation()
+        const nextRules = withSkillSourceCycled(state.rules, groupId)
+        setState({ ...state, rules: nextRules })
+        try {
+          const value = await call('setRules', { key, rules: nextRules })
+          setState((prev) => ({ ...prev, rules: value.rules }))
+          setNote(value.persisted ? null : '规则已生效，但写盘失败（重启后会回退）')
+        } catch (error) {
+          setNote(`保存失败：${String(error.message ?? error)}`)
+        }
+      }
+
       /** 技能现在是否被规则隐藏。规则形状：rules.skills.deny = [名字]。 */
       const isSkillHidden = (skillName, rules) => (rules?.skills?.deny ?? []).includes(skillName)
 
@@ -599,14 +644,21 @@ window.__ModuleLoader__.load({
               'div',
               { style: { ...S.card, marginTop: 4 } },
               h('h2', { style: S.title }, '插件技能包'),
-              skillGroups.map((group) =>
-                h(
+              skillGroups.map((group) => {
+                // 技能组同样有来源级三态：'off' 整组隐藏、'on' 整组放出、
+                // 缺省按逐个技能的 deny 记忆算。
+                const srcState = skillSourceStateOf(state?.rules, group.id)
+                const locked = srcState !== 'inherit'
+                const shown = group.skills.filter(
+                  (skill) => !effectiveSkillHidden(skill.name, group.id, state?.rules),
+                ).length
+                return h(
                   'details',
                   {
                     key: group.id,
                     style:
                       dragId !== null && dragId !== group.id
-                      ? { ...S.group, border: `1px dashed ${T.brand}` }
+                        ? { ...S.group, border: `1px dashed ${T.brand}` }
                         : S.group,
                     onDragOver: (event) => event.preventDefault(),
                     onDrop: (event) => {
@@ -621,26 +673,48 @@ window.__ModuleLoader__.load({
                     { style: S.summary },
                     h('span', gripProps('skills', skillGroups, group.id), '⠿'),
                     h('span', { style: S.caret }, openIds.has(group.id) ? '▾' : '▸'),
-                    `${group.label}　${
-                      group.skills.filter((skill) => !isSkillHidden(skill.name, state?.rules)).length
-                    }/${group.skills.length}`,
+                    // 三态方框：常规=框内白方块，启用=打勾，禁用=空框。
+                    h('span', {
+                      title:
+                        srcState === 'inherit'
+                          ? '常规：按下面的逐个技能选择'
+                          : srcState === 'on'
+                            ? '全部启用：忽略逐个技能选择（点一下变成全部禁用）'
+                            : '全部禁用：忽略逐个技能选择（点一下回到常规）',
+                      role: 'button',
+                      style: {
+                        ...S.sourceBox,
+                        ...(srcState === 'on' ? S.sourceOn : {}),
+                        ...(srcState === 'off' ? S.sourceOff : {}),
+                      },
+                      onClick: (event) => onCycleSkillSource(group.id, event),
+                    },
+                      srcState === 'on' ? '✓' : srcState === 'off' ? '' : h('span', { style: S.sourceInheritDot }),
+                    ),
+                    `${group.label}　${shown}/${group.skills.length}`,
                   ),
                   group.skills.map((skill) =>
                     h(
                       'label',
-                      { key: skill.name, style: S.row },
+                      {
+                        key: skill.name,
+                        style: locked ? { ...S.row, ...S.rowDimmed } : S.row,
+                        title: locked ? '受来源级开关控制，切回常规后可单独调整' : undefined,
+                      },
                       h('input', {
                         type: 'checkbox',
                         style: S.checkbox,
+                        // 勾选状态显示「逐个技能的 deny 记忆」，整组开关期间禁用。
                         checked: !isSkillHidden(skill.name, state?.rules),
+                        disabled: locked,
                         onChange: (event) => onToggleSkill(skill.name, event.target.checked),
                       }),
                       h('span', { style: S.code }, skill.name),
                       h('span', { style: S.dim }, (skill.description ?? '').slice(0, 70)),
                     ),
                   ),
-                ),
-              ),
+                )
+              }),
             )
           : null,
 

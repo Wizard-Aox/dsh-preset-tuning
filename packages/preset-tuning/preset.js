@@ -18,7 +18,7 @@
  * 选择任意 preset（包括系统内置 preset）配置即可。
  */
 
-import { asStringArray, DEFAULT_SECTION_ORDER, normalizeTools } from './rules.js'
+import { DEFAULT_SECTION_ORDER, normalizeSkills, normalizeTools } from './rules.js'
 
 /** Loader 诊断里显示的插件名。 */
 const name = 'dsh-preset-tuning'
@@ -81,15 +81,10 @@ function normalizeConfig(raw) {
     }
   })
 
-  const skillsRaw = value.skills ?? {}
-  if (typeof skillsRaw !== 'object' || Array.isArray(skillsRaw)) {
-    throw new TypeError('dsh-preset-tuning: config.skills 必须是对象')
-  }
-
   return {
     key,
     tools: normalizeTools(value.tools, 'config.tools'),
-    skills: { deny: asStringArray(skillsRaw.deny, 'config.skills.deny') },
+    skills: normalizeSkills(value.skills, 'config.skills'),
     prompts: { sections },
   }
 }
@@ -124,7 +119,8 @@ function apply(ctx, rawConfig) {
     config.tools.allow.length > 0 ||
     config.tools.except.length > 0 ||
     Object.keys(config.tools.sources).length > 0 ||
-    config.skills.deny.length > 0
+    config.skills.deny.length > 0 ||
+    Object.keys(config.skills.sources).length > 0
 
   if (config.key !== undefined) {
     ctx.inject(['tuningRegistry'], (child) => {
