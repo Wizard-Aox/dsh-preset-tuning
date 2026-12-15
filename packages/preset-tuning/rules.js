@@ -199,6 +199,85 @@ export function packageFromPath(filePath) {
 }
 
 /**
+ * 算一个技能的组 id（与界面 skillGroups 的分组口径一致）。
+ * 优先从技能文件路径反推所属包名，推不出来时退回技能 provider，最后是 unknown。
+ * @param {object} skill - 技能清单条目（真身，不是我们注册的影子）。
+ * @returns {string} 组 id。
+ */
+export function skillGroupOf(skill) {
+  return String(packageFromPath(skill?.path) ?? skill?.provider ?? 'unknown')
+}
+
+/**
+ * 把技能清单 + 技能规则算成「组 + 条目可见性 + 需要隐藏的名字」。
+ *
+ * 归属必须用全局层的真身：生效清单里被隐藏的技能会读成我们注册的影子
+ * （source: runtime、没有 path/provider），不能拿它来分组。
+ *
+ * @param {object[]} effective - 该 agent 的生效技能清单。
+ * @param {object[]} global - 全局层技能清单（真身）。
+ * @param {{deny: string[], sources: Record<string, 'on'|'off'>}} skillRules - 归一化后的 skills 规则。
+ * @returns {{
+ *   groups: Array<{ id: string, label: string, mode: 'all'|'none'|'inherit', items: Array<{ name: string, enabled: boolean }>, enabled: number, hidden: number }>,
+ *   hidden: string[],
+ * }} 技能计划。
+ */
+export function skillPlan(effective, global, skillRules) {
+  const originals = new Map(global.map((item) => [item.name, item]))
+  const groupOf = new Map()
+  const ordered = []
+  const seen = new Set()
+  for (const item of effective) {
+    if (seen.has(item.name)) continue
+    seen.add(item.name)
+    const real = item.source === 'runtime' ? originals.get(item.name) ?? item : item
+    const groupId = skillGroupOf(real)
+    groupOf.set(item.name, groupId)
+    ordered.push({ name: item.name, groupId })
+  }
+
+  const deny = new Set(skillRules.deny ?? [])
+  const sources = skillRules.sources ?? {}
+  const candidateNames = new Set([...groupOf.keys(), ...deny])
+  const hidden = []
+  for (const name of candidateNames) {
+    const groupId = groupOf.get(name)
+    const state = groupId === undefined ? undefined : sources[groupId]
+    if (state === 'off') hidden.push(name)
+    else if (state === 'on') continue
+    else if (deny.has(name)) hidden.push(name)
+  }
+  const hiddenSet = new Set(hidden)
+
+  const buckets = new Map()
+  for (const item of ordered) {
+    let bucket = buckets.get(item.groupId)
+    if (bucket === undefined) {
+      const state = sources[item.groupId]
+      bucket = {
+        id: item.groupId,
+        label: item.groupId,
+        mode: state === 'on' ? 'all' : state === 'off' ? 'none' : 'inherit',
+        items: [],
+        enabled: 0,
+        hidden: 0,
+      }
+      buckets.set(item.groupId, bucket)
+    }
+    const enabled = !hiddenSet.has(item.name)
+    bucket.items.push({ name: item.name, enabled })
+    if (enabled) bucket.enabled += 1
+    else bucket.hidden += 1
+  }
+
+  const groups = [...buckets.values()].sort((left, right) => left.id.localeCompare(right.id))
+  for (const group of groups) {
+    group.items.sort((left, right) => left.name.localeCompare(right.name))
+  }
+  return { groups, hidden }
+}
+
+/**
  * 把「规则 + 当前工具清单」算成一份掩码计划。
  *
  * 纯函数：不调用 restrict()、不读写文件。Host 运行期用它施加掩码，清单读取用它

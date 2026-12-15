@@ -132,13 +132,17 @@ agent.ctx.tools.restrict({ deny: [...], allow: [...], except: [...] })
 
 ### 管理工具：`tools_list` / `tools_set`
 
-插件注册两个工具，让 Agent 自己查、自己开关（v0.4.0 起）：
+插件注册两个工具，让 Agent 自己查、自己开关（v0.4.0 起；v0.6.0 起统一管理工具与技能）：
 
 ```
-tools_list   { filter?, source? }      列出全部工具（含被隐藏的）及启停状态
-tools_set    { tool, enabled }         单个工具，仅在来源为 inherit 时有效
-             { source, mode }          整组：all / none / inherit
+tools_list   { kind?, filter?, group? }  列出工具与技能（含被隐藏的）及启停状态
+                                         kind = all（默认）/ tool / skill
+tools_set    { kind, name, enabled }     单个条目（工具或技能），仅在所属组为 inherit 时有效
+             { kind, group, mode }       整组：all / none / inherit
 ```
+
+`tools_list` 返回 `{ total, enabled, hidden, groups, manageAvailable }`，
+其中 `groups[]` 每项是 `{ kind, id, label, mode, enabled, hidden, items: [{ name, enabled }] }`。
 
 三个要点：
 
@@ -152,29 +156,37 @@ Agent 不能改工具，把 `tools_set` 写进 `tools.deny` 就行——不需�
 **允许自残**：Agent 可以把 `tools_set` 自己关掉，那样它只能等人手动救。
 这是刻意的自由，不是遗漏。
 
-整组与单选互斥：来源处于 `all` / `none` 时，`tools_set` 拒绝单独开关它的
-某个工具，并要求先切回 `inherit`。否则「整组关掉但留这一个」的语义会变得
+整组与单选互斥：来源/技能组处于 `all` / `none` 时，`tools_set` 拒绝单独开关它的
+某个条目，并要求先切回 `inherit`。否则「整组关掉但留这一个」的语义会变得
 无法预测。
 
-### 工具可用性说明是自动生成的
+### 工具与技能可用性说明是自动生成的
 
-`preset-tuning:notice` 段落不再手写。插件按**实际隐藏了哪些工具、分属哪些来源**
-生成，粒度是「删减的组 + 该组实时可用数」：
+`preset-tuning:notice` 段落不再手写。插件常驻的是**所有工具组与技能组的组级启用概览**，
+具体到单个条目的明细由模型按需调 `tools_list` 拉取：
 
 ```
-可用工具（102/398）
-已删减：notion 55/77、rea 0/274；其余 23 组未改动
+# 工具与技能可用性
+
+工具（可用 48/333）
+- mcp:rea（none）：0/12
+- tool-fs（inherit）：5/5
+...
+
+技能（可用 3/5）
+- @tt-a1i/archify-dsh（none）：0/1
+- office（inherit）：1/1
+...
 ```
 
 两个刻意的取舍：
 
 - **一定带分母**。只报「N 个未启用」会让人以为丢了 N 个能力，而一整套 rea
   就能占掉两百多——有分母才看得出那只是「主动收起了大部分」。
-- **未列出的组要明说一句「N 组未改动」**。不写这句，读者分不清是「其余都完整」
-  还是「漏列了」；写了就是断言，覆盖所有没出现的组。这一句换来的是省掉二十多个
-  `(N/N)`——那些占总篇幅八成、信息量为零。
+- **覆盖所有组，不只列被删减的组**，并在每个组名后标出三态模式
+  （`all` / `none` / `inherit`），避免 `0/12` 分不清是整组关闭还是逐个关掉。
 
-隐藏数为 0 时返回空串，整段自动消失。规则一变文本跟着变，所以不会说假话。
+规则或工具清单一变文本跟着变，所以不会说假话；没有可列出的组时返回空串。
 
 组合里如果还手写着同名段落，**同层重复名字会让 section 注册抛错**，必须删掉。
 

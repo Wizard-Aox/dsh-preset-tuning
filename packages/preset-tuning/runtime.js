@@ -44,6 +44,7 @@ import {
   normalizeSkills,
   normalizeTools,
   packageFromPath,
+  skillPlan,
 } from './rules.js'
 
 /**
@@ -64,6 +65,17 @@ async function loadDefineTool() {
   } catch {
     return undefined
   }
+}
+
+/**
+ * 计算工具掩码的稳定指纹。用于工具变化重算时判断掩码有没有变；
+ * 相同就跳过，避免无意义地撤销/重装以及 tools/change 自触发。
+ * @param {{deny?: string[], allow?: string[]}} filter - 掩码。
+ * @returns {string} 指纹。
+ */
+function maskSignatureOf(filter) {
+  const sortOrNull = (list) => (list === undefined ? null : [...list].sort())
+  return JSON.stringify({ deny: sortOrNull(filter.deny), allow: sortOrNull(filter.allow) })
 }
 
 /**
@@ -105,14 +117,84 @@ function describeSkills(effective, global) {
 export function installTuningRuntime({ ctx, service }) {
   /**
    * 跟踪到的 agent。
-   * @type {Map<object, { key: string, known: string[], hidden: string[], enabled: string[], disposeMask?: () => void, disposeSkills: Array<() => void> }>}
+   * @type {Map<object, { key: string, known: string[], hidden: string[], enabled: string[], skillGroups: object[], skillOriginals: Map<string, object>, disposeMask?: () => void, maskSignature?: string, disposeSkills: Array<() => void> }>}
    */
   const agents = new Map()
   /** @type {Map<string, Set<object>>} preset id → 该 preset 的活跃 agent */
   const byKey = new Map()
 
+  /** 合并 tools/change 的防抖定时器；undefined 表示当前没有待处理的刷新。 */
+  let toolRefreshTimer
+  /** 调用 tools.restrict() / 撤销掩码时的嵌套计数：>0 时忽略自己发出的 tools/change。 */
+  let toolEffectDepth = 0
+  /** 合并 skills/change 的防抖定时器。 */
+  let skillRefreshTimer
+  /** 调用 skills.register() / 撤销影子时的嵌套计数：>0 时忽略自己发出的 skills/change。 */
+  let skillEffectDepth = 0
+
   /** @param {string} message - 告警内容。 */
   const warn = (message) => ctx.logger.warn(`dsh-preset-tuning: ${message}`)
+
+  /**
+   * 在调用 tools.restrict() / 撤销掩码期间屏蔽自己发出的 tools/change。
+   * 否则监听器会把插件自己的变更当成外部工具变化，反复触发重算。
+   * @template T
+   * @param {() => T} fn - 同步调用。
+   * @returns {T} 返回值。
+   */
+  function withToolEffect(fn) {
+    toolEffectDepth += 1
+    try {
+      return fn()
+    } finally {
+      toolEffectDepth -= 1
+    }
+  }
+
+  /**
+   * 在注册/撤销技能影子期间屏蔽自己发出的 skills/change。
+   * 否则监听器会把插件自己的影子变更当成外部技能目录变化，反复刷新。
+   * @template T
+   * @param {() => T} fn - 同步调用。
+   * @returns {T} 返回值。
+   */
+  function withSkillEffect(fn) {
+    skillEffectDepth += 1
+    try {
+      return fn()
+    } finally {
+      skillEffectDepth -= 1
+    }
+  }
+
+  /**
+   * 构造与 dsh-tool-skill 一致的技能查询选项。
+   *
+   * 必须带上 agent 的工作目录：不带 cwd 时，工作区级技能（比如本工作区的
+   * `.dsh/skills/memory`）不会出现在 skills.list() 的清单里。
+   *
+   * @param {object | undefined} scope - 活跃 agent（带 session）或预设代际作用域键。
+   * @returns {Promise<object>} skills.list() 的查询选项。
+   */
+  async function skillLookupFor(scope) {
+    const base = { scope }
+    if (scope === undefined || scope.session === undefined) return base
+    const working = ctx.get('workingDirectory')
+    if (working === undefined) return base
+    try {
+      const host = typeof working.host === 'function' ? working.host(scope.session) : undefined
+      if (host !== undefined && typeof host.cwd === 'string') {
+        return { ...base, cwd: host.cwd, host: host.id }
+      }
+      if (typeof working.ensure === 'function') {
+        const cwd = await working.ensure(scope)
+        if (typeof cwd === 'string' && cwd.length > 0) return { ...base, cwd }
+      }
+    } catch {
+      // 拿不到工作目录就退回只按 scope 查；全局/预设层仍可见，仅少了工作区技能。
+    }
+    return base
+  }
 
   /**
    * 读出 agent 当前装配的 preset id。
@@ -207,7 +289,7 @@ export function installTuningRuntime({ ctx, service }) {
     const dispose = entry.disposeMask
     entry.disposeMask = undefined
     try {
-      dispose()
+      withToolEffect(dispose)
     } catch (error) {
       warn(`撤销旧掩码失败：${String(error)}`)
     }
@@ -222,7 +304,7 @@ export function installTuningRuntime({ ctx, service }) {
     entry.disposeSkills = []
     for (const dispose of disposers) {
       try {
-        dispose()
+        withSkillEffect(dispose)
       } catch {
         // 已失效的撤销函数忽略。
       }
@@ -265,48 +347,6 @@ export function installTuningRuntime({ ctx, service }) {
   }
 
   /**
-   * 计算一个技能的组 id（与 index.js 里 skillGroups 的分组口径一致）。
-   * @param {object} skill - 技能清单条目（真身）。
-   * @returns {string} 组 id。
-   */
-  function skillGroupOf(skill) {
-    return String(packageFromPath(skill.path) ?? skill.provider ?? 'unknown')
-  }
-
-  /**
-   * 按当前规则计算某个 agent 里应被隐藏的技能名。
-   *
-   * 组级三态优先：'off' 整组隐藏、'on' 整组放出；缺省按逐个技能的 deny 名单算。
-   * 注意用全局层的真身找技能组——生效清单里被隐藏的技能会读成我们注册的影子
-   * （source: runtime、没有 path/provider），不能拿它来分组。
-   *
-   * @param {object[]} effective - 该 agent 的生效清单。
-   * @param {object[]} global - 全局层清单。
-   * @param {object} skillRules - 归一化后的 skills 规则。
-   * @returns {string[]} 要注册影子的技能名。
-   */
-  function hiddenSkillNames(effective, global, skillRules) {
-    const originals = new Map(global.map((item) => [item.name, item]))
-    const groupOf = new Map()
-    for (const item of effective) {
-      const real = item.source === 'runtime' ? originals.get(item.name) ?? item : item
-      groupOf.set(item.name, skillGroupOf(real))
-    }
-    const deny = new Set(skillRules.deny)
-    const sources = skillRules.sources ?? {}
-    const candidateNames = new Set([...groupOf.keys(), ...deny])
-    const hidden = []
-    for (const name of candidateNames) {
-      const groupId = groupOf.get(name)
-      const state = groupId === undefined ? undefined : sources[groupId]
-      if (state === 'off') hidden.push(name)
-      else if (state === 'on') continue
-      else if (deny.has(name)) hidden.push(name)
-    }
-    return hidden
-  }
-
-  /**
    * 异步刷新一个 agent 的技能影子。
    *
    * 工具规则只需要名字就能匹配；技能组级开关则要先读技能清单，才知道组里有
@@ -329,12 +369,14 @@ export function installTuningRuntime({ ctx, service }) {
       if (rules.skills.deny.length > 0 || Object.keys(rules.skills.sources ?? {}).length > 0) {
         warn('找不到 skills 服务，技能隐藏规则未生效')
       }
+      entry.skillGroups = []
       return
     }
     let effective
     let global
+    const lookup = await skillLookupFor(agent)
     try {
-      ;[effective, global] = await Promise.all([skills.list({ scope: agent }), skills.list({})])
+      ;[effective, global] = await Promise.all([skills.list(lookup), skills.list({})])
     } catch (error) {
       warn(`读取技能清单失败，技能隐藏规则未更新：${String(error)}`)
       return
@@ -342,25 +384,38 @@ export function installTuningRuntime({ ctx, service }) {
     // 异步等待期间规则可能又变了，或 agent 已销毁——丢弃过期结果。
     if (agents.get(agent) !== entry || entry.skillGeneration !== generation) return
 
-    const hiddenNames = hiddenSkillNames(effective, global, rules.skills)
+    // 记住真身元数据：被影子遮住的技能（尤其是预设/工作区作用域提供的）在
+    // 全局清单里可能查不到，下次重算要靠这份缓存还原它的分组。
+    const originalCache = entry.skillOriginals ?? new Map()
+    for (const item of effective) {
+      if (item.source !== 'runtime') originalCache.set(item.name, item)
+    }
+    entry.skillOriginals = originalCache
+    const originals = new Map(global.map((item) => [item.name, item]))
+    for (const [name, item] of originalCache) originals.set(name, item)
+
+    const plan = skillPlan(effective, [...originals.values()], rules.skills)
+    entry.skillGroups = plan.groups
     // 先撤掉旧影子再注册新影子：同一作用域下同名 runtime 技能先到先得，
     // 旧的还在时新注册会被忽略并打警告。
-    disposeSkillShadows(entry)
-    for (const skillName of hiddenNames) {
-      try {
-        entry.disposeSkills.push(
-          skills.register({
-            name: skillName,
-            description: '（本 preset 中已隐藏）',
-            content: `该技能在 preset "${key}" 中被隐藏。`,
-            source: 'runtime',
-            invocation: { modelInvocable: false, userInvocable: false },
-          }),
-        )
-      } catch (error) {
-        warn(`注册技能影子 "${skillName}" 失败：${String(error)}`)
+    withSkillEffect(() => {
+      disposeSkillShadows(entry)
+      for (const skillName of plan.hidden) {
+        try {
+          entry.disposeSkills.push(
+            skills.register({
+              name: skillName,
+              description: '（本 preset 中已隐藏）',
+              content: `该技能在 preset "${key}" 中被隐藏。`,
+              source: 'runtime',
+              invocation: { modelInvocable: false, userInvocable: false },
+            }),
+          )
+        } catch (error) {
+          warn(`注册技能影子 "${skillName}" 失败：${String(error)}`)
+        }
       }
-    }
+    })
   }
 
   /**
@@ -382,12 +437,22 @@ export function installTuningRuntime({ ctx, service }) {
       warn('找不到 tools 服务，跳过工具过滤')
       return
     }
+    /** 清掉旧掩码并复位指纹。 */
+    const clearMask = () => {
+      disposeMask(entry)
+      entry.maskSignature = undefined
+    }
     const known = knownToolNames(tools, agent)
     if (known.length === 0) {
       entry.known = []
       entry.hidden = []
       entry.enabled = []
-      const hasRules = rules.tools.deny.length > 0 || rules.tools.allow.length > 0 || rules.tools.except.length > 0
+      clearMask()
+      const hasRules =
+        rules.tools.deny.length > 0 ||
+        rules.tools.allow.length > 0 ||
+        rules.tools.except.length > 0 ||
+        Object.keys(rules.tools.sources ?? {}).length > 0
       if (hasRules) warn('读不到工具清单，跳过工具过滤（配置未生效）')
       return
     }
@@ -398,21 +463,31 @@ export function installTuningRuntime({ ctx, service }) {
     const hiddenSet = new Set(plan.hidden)
     entry.enabled = known.filter((toolName) => !hiddenSet.has(toolName))
 
-    if (plan.filter.deny === undefined && plan.filter.allow === undefined) {
-      ctx.logger.debug?.(`dsh-preset-tuning: preset "${key}" 没有需要改动的工具`)
-      return
-    }
+    const hasFilter = plan.filter.deny !== undefined || plan.filter.allow !== undefined
 
     const summary =
       `隐藏 ${plan.filter.deny?.length ?? 0} 个工具` +
       `${plan.filter.allow === undefined ? '' : `，只保留 ${plan.filter.allow.length} 个`}`
 
     if (plan.rules.tools.dryRun) {
+      clearMask()
       ctx.logger.info(`dsh-preset-tuning: [dryRun] 将${summary}（preset "${key}"，agent ${agent.id ?? '?'}）`)
       return
     }
 
-    entry.disposeMask = tools.restrict(plan.filter)
+    if (!hasFilter) {
+      clearMask()
+      ctx.logger.debug?.(`dsh-preset-tuning: preset "${key}" 没有需要改动的工具`)
+      return
+    }
+
+    const signature = maskSignatureOf(plan.filter)
+    if (entry.disposeMask !== undefined && entry.maskSignature === signature) return
+
+    // 先撤旧掩码再装新的；这期间 tools/change 由 withToolEffect 屏蔽。
+    clearMask()
+    entry.disposeMask = withToolEffect(() => tools.restrict(plan.filter))
+    entry.maskSignature = signature
     ctx.logger.info(`dsh-preset-tuning: 已${summary}（preset "${key}"，agent ${agent.id ?? '?'}）`)
   }
 
@@ -450,7 +525,10 @@ export function installTuningRuntime({ ctx, service }) {
           known: [],
           hidden: [],
           enabled: [],
+          skillGroups: [],
+          skillOriginals: new Map(),
           disposeMask: undefined,
+          maskSignature: undefined,
           disposeSkills: [],
           skillGeneration: 0,
         }
@@ -462,9 +540,11 @@ export function installTuningRuntime({ ctx, service }) {
         entry.known = []
         entry.hidden = []
         entry.enabled = []
-      } else {
-        disposeMask(entry)
+        entry.skillGroups = []
+        entry.skillOriginals = new Map()
+        entry.maskSignature = undefined
       }
+      // 同 key 重算时不预先撤销掩码：交给 applyToolMask 对比指纹，没变就跳过。
       addToKey(key, agent)
 
       const rules = rulesFor(key)
@@ -502,16 +582,90 @@ export function installTuningRuntime({ ctx, service }) {
   }
 
   /**
-   * 生成「工具可用性说明」文本（按 agent 现算）。
+   * 工具变化时只重算工具掩码（不重刷技能影子）。
+   *
+   * 如果发现 agent 的 preset 已经变了，退回完整的 applyAgent。
+   *
+   * @param {object} agent - 目标 agent。
+   */
+  function refreshToolMask(agent) {
+    try {
+      const entry = agents.get(agent)
+      if (entry === undefined) return
+      const scoped = agent?.ctx
+      if (scoped === undefined) return
+      const key = presetIdOf(agent)
+      if (key === undefined || key !== entry.key) {
+        void applyAgent(agent)
+        return
+      }
+      applyToolMask(agent, scoped, entry, key, rulesFor(key))
+    } catch (error) {
+      warn(`工具变化后刷新掩码失败：${String(error)}`)
+    }
+  }
+
+  /**
+   * 合并同一轮里连续的工具变更（一次 MCP 工具同步会连续注册多个工具）。
+   */
+  function scheduleToolRefresh() {
+    if (toolRefreshTimer !== undefined) return
+    toolRefreshTimer = setTimeout(() => {
+      toolRefreshTimer = undefined
+      for (const agent of [...agents.keys()]) refreshToolMask(agent)
+    }, 50)
+  }
+
+  /**
+   * 技能目录变化时只重刷技能影子与技能组快照（不碰工具掩码）。
+   * @param {object} agent - 目标 agent。
+   */
+  function refreshSkills(agent) {
+    try {
+      const entry = agents.get(agent)
+      if (entry === undefined) return
+      if (agent?.ctx === undefined) return
+      const key = presetIdOf(agent)
+      if (key === undefined || key !== entry.key) {
+        void applyAgent(agent)
+        return
+      }
+      entry.skillGeneration += 1
+      const generation = entry.skillGeneration
+      void applySkillShadows(agent, entry, key, rulesFor(key), generation).catch((error) => {
+        warn(`技能变化后刷新失败：${String(error)}`)
+      })
+    } catch (error) {
+      warn(`技能变化后刷新失败：${String(error)}`)
+    }
+  }
+
+  /** 合并同一轮里连续的技能变更（目录刷新、技能包加载等）。 */
+  function scheduleSkillRefresh() {
+    if (skillRefreshTimer !== undefined) return
+    skillRefreshTimer = setTimeout(() => {
+      skillRefreshTimer = undefined
+      for (const agent of [...agents.keys()]) refreshSkills(agent)
+    }, 50)
+  }
+
+  /**
+   * 生成「工具与技能可用性」文本（按 agent 现算）。
+   *
+   * 设计：这里常驻的是**组级**启用概览（覆盖所有工具组与技能组），
+   * 具体到单个工具/技能的明细由模型按需调 tools_list 拉取。
+   *
    * @param {object} agent - 求值时的 agent。
-   * @returns {string} 说明文本；没有隐藏工具时为空串。
+   * @returns {string} 说明文本；没有可列出的组时为空串。
    */
   function noticeText(agent) {
     const entry = agent === undefined || agent === null ? undefined : agents.get(agent)
-    const hidden = entry?.hidden ?? []
-    if (hidden.length === 0) return ''
+    if (entry === undefined) return ''
     const known = entry?.known ?? []
+    const hidden = entry?.hidden ?? []
     const hiddenSet = new Set(hidden)
+    const skillGroups = entry.skillGroups ?? []
+    if (known.length === 0 && skillGroups.length === 0) return ''
 
     let owners
     let exact
@@ -523,36 +677,65 @@ export function installTuningRuntime({ ctx, service }) {
       exact = new Map()
     }
 
+    const toolSources = rulesFor(entry.key).tools.sources ?? {}
+    const toolModeOf = (id) => {
+      const state = toolSources[id]
+      return state === 'on' ? 'all' : state === 'off' ? 'none' : 'inherit'
+    }
+
+    // 工具组：按 group id 聚合，覆盖所有已知工具组（不只是被隐藏的）
     const perSource = new Map()
     for (const toolName of known) {
       const group = classify(toolName, owners, exact)
-      const label = String(group.label ?? group.id)
-      let bucket = perSource.get(label)
+      let bucket = perSource.get(group.id)
       if (bucket === undefined) {
-        bucket = { total: 0, hidden: 0 }
-        perSource.set(label, bucket)
+        bucket = {
+          id: group.id,
+          label: String(group.label ?? group.id),
+          mode: toolModeOf(group.id),
+          total: 0,
+          hidden: 0,
+        }
+        perSource.set(group.id, bucket)
       }
       bucket.total += 1
       if (hiddenSet.has(toolName)) bucket.hidden += 1
     }
+    const toolBuckets = [...perSource.values()].sort((left, right) => left.id.localeCompare(right.id))
 
-    const trimmedGroups = [...perSource].filter(([, bucket]) => bucket.hidden > 0)
-    trimmedGroups.sort(
-      (left, right) => right[1].total - right[1].hidden - (left[1].total - left[1].hidden),
+    const lines = ['# 工具与技能可用性', '']
+    if (toolBuckets.length > 0) {
+      const total = known.length
+      const available = total - hidden.length
+      lines.push(`工具（可用 ${available}/${total}）`)
+      for (const bucket of toolBuckets) {
+        const display = bucket.id === UNCLASSIFIED.id ? bucket.label : bucket.id
+        lines.push(`- ${display}（${bucket.mode}）：${bucket.total - bucket.hidden}/${bucket.total}`)
+      }
+    }
+    if (skillGroups.length > 0) {
+      let skillTotal = 0
+      let skillEnabled = 0
+      for (const group of skillGroups) {
+        skillTotal += group.items.length
+        skillEnabled += group.enabled
+      }
+      if (toolBuckets.length > 0) lines.push('')
+      lines.push(`技能（可用 ${skillEnabled}/${skillTotal}）`)
+      for (const group of [...skillGroups].sort((left, right) => left.id.localeCompare(right.id))) {
+        lines.push(`- ${group.id}（${group.mode}）：${group.enabled}/${group.items.length}`)
+      }
+    }
+
+    const manageGone = hiddenSet.has('tools_set') || hiddenSet.has('tools_list')
+    lines.push(
+      '',
+      manageGone
+        ? '（管理工具已关闭，需要术在「能力调优」页恢复）'
+        : '用 tools_list 查看明细，用 tools_set 切换单个条目或整组。',
     )
-    const parts = trimmedGroups
-      .map(([label, bucket]) => `${label} ${bucket.total - bucket.hidden}/${bucket.total}`)
-      .join('、')
 
-    const untouched = perSource.size - trimmedGroups.length
-    const rest = untouched > 0 ? `；其余 ${untouched} 组未改动` : ''
-
-    const total = known.length
-    const available = total - hidden.length
-    const manageGone = hiddenSet.has('tools_set')
-    const tail = manageGone ? '\n（管理工具已关闭，需要术在「能力调优」页恢复）' : ''
-
-    return `# 工具可用性说明\n\n可用工具（${available}/${total}）\n已删减：${parts}${rest}${tail}`
+    return lines.join('\n')
   }
 
   /**
@@ -573,10 +756,19 @@ export function installTuningRuntime({ ctx, service }) {
     try {
       const skillsService = ctx.get('skills')
       if (skillsService !== undefined && typeof skillsService.list === 'function') {
-        const [effective, global] = await Promise.all([
-          skillsService.list({ scope }),
+        const lookup = await skillLookupFor(scope)
+        const [effective, globalRaw] = await Promise.all([
+          skillsService.list(lookup),
           skillsService.list({}),
         ])
+        // 合并缓存里的真身元数据，让被影子的预设/工作区技能仍能按原分组展示。
+        let global = globalRaw
+        const cached = agents.get(scope)?.skillOriginals
+        if (cached !== undefined && cached.size > 0) {
+          const merged = new Map(globalRaw.map((item) => [item.name, item]))
+          for (const [name, item] of cached) merged.set(name, item)
+          global = [...merged.values()]
+        }
         skills = describeSkills(effective, global)
       }
     } catch {
@@ -649,6 +841,34 @@ export function installTuningRuntime({ ctx, service }) {
     }
   })
 
+  // 工具清单会在运行期变化：MCP 服务器异步连接、重连、插件热更新都会后补注册
+  // 工具。只在 agent 创建时拍快照会漏掉这些晚到的工具，所以监听 tools/change
+  // 重算掩码；自己的 restrict/撤销已由 withToolEffect 屏蔽。
+  ctx.on('tools/change', () => {
+    if (toolEffectDepth > 0) return
+    scheduleToolRefresh()
+  })
+  ctx.effect(() => () => {
+    if (toolRefreshTimer !== undefined) {
+      clearTimeout(toolRefreshTimer)
+      toolRefreshTimer = undefined
+    }
+  }, 'dsh-preset-tuning.tools-refresh')
+
+  // 技能目录也会晚到或临时变化（工作区技能、技能包、provider invalidate）。
+  // 影子和技能组快照要跟着刷新，否则常驻概览和 tools_list 会漏掉后来出现的技能；
+  // 自己的影子注册/撤销已由 withSkillEffect 屏蔽。
+  ctx.on('skills/change', () => {
+    if (skillEffectDepth > 0) return
+    scheduleSkillRefresh()
+  })
+  ctx.effect(() => () => {
+    if (skillRefreshTimer !== undefined) {
+      clearTimeout(skillRefreshTimer)
+      skillRefreshTimer = undefined
+    }
+  }, 'dsh-preset-tuning.skills-refresh')
+
   // 规则变化（setRules / 文件重载 / 内联默认值注册）→ 重算受影响的 preset。
   if (typeof service.watch === 'function') {
     const stopWatch = service.watch((key) => {
@@ -702,10 +922,14 @@ export function installTuningRuntime({ ctx, service }) {
    * @param {Function} defineTool - dsh-tools 的 defineTool。
    */
   function registerManagementTools(child, defineTool) {
+    /** 取当前 agent 的跟踪条目。 */
+    const entryFor = (agent) => (agent === undefined || agent === null ? undefined : agents.get(agent))
+
     /** 当前 agent 的已知工具与隐藏集合。 */
     const viewFor = (agent) => {
-      const entry = agent === undefined || agent === null ? undefined : agents.get(agent)
+      const entry = entryFor(agent)
       return {
+        entry,
         key: entry?.key,
         known: entry?.known ?? [],
         hidden: new Set(entry?.hidden ?? []),
@@ -714,6 +938,9 @@ export function installTuningRuntime({ ctx, service }) {
 
     /** 归属表；读不到就返回 undefined，调用方按「未归类」处理。 */
     const ownerIndexNow = () => ownerIndex()
+
+    /** 规则里的来源三态（on/off/缺省）→ 对外 mode 名。 */
+    const modeOfState = (state) => (state === 'on' ? 'all' : state === 'off' ? 'none' : 'inherit')
 
     /**
      * 把「来源」参数规范化成 rules.sources 里的键。
@@ -731,22 +958,40 @@ export function installTuningRuntime({ ctx, service }) {
       return input
     }
 
+    /**
+     * 把「技能组」参数规范化成 rules.skills.sources 里的键。
+     * 接受组 id 或显示名；找不到时原样返回，和工具侧一致。
+     */
+    const resolveSkillGroupId = (input, agent) => {
+      const entry = entryFor(agent)
+      for (const group of entry?.skillGroups ?? []) {
+        if (group.id === input) return group.id
+        if (group.label === input) return group.id
+      }
+      return input
+    }
+
     child.effect(
       () =>
         child.tools.register(
           defineTool({
             name: 'tools_list',
             description:
-              '列出工具及其启停状态，包含当前被隐藏、模型看不到的那些。需要知道自己有哪些能力被关掉时用它；具体到某个工具名后再用 tools_set 打开。',
+              '列出工具与技能的启用情况及明细，包含当前被隐藏、模型看不到的那些。结果会列出每个组的条目名与开关状态；建议用 kind / filter / group 收窄范围，避免一次拉取过多。具体条目名可用 tools_set 打开或关闭。',
             parameters: {
+              kind: {
+                type: 'string',
+                enum: ['all', 'tool', 'skill'],
+                description: 'all（默认）工具和技能都列；tool 只列工具；skill 只列技能。',
+              },
               filter: {
                 type: 'string',
                 enum: ['all', 'enabled', 'disabled'],
                 description: 'all（默认）列全部；enabled 只列开着的；disabled 只列关着的。',
               },
-              source: {
+              group: {
                 type: 'string',
-                description: '只列某个来源，例如 "mcp:notion"、包名或 "未归类"。',
+                description: '只列某个组：工具组或技能组的 id / 显示名，例如 "mcp:rea"、技能组 "@tt-a1i/archify-dsh"。',
               },
             },
             output: {
@@ -757,109 +1002,154 @@ export function installTuningRuntime({ ctx, service }) {
                   total: { type: 'integer', required: true },
                   enabled: { type: 'integer', required: true },
                   hidden: { type: 'integer', required: true },
-                  sources: {
+                  groups: {
                     type: 'array',
                     required: true,
                     items: {
                       type: 'object',
                       additionalProperties: false,
                       properties: {
+                        kind: { type: 'string', required: true },
                         id: { type: 'string', required: true },
                         label: { type: 'string', required: true },
                         mode: { type: 'string', required: true },
                         enabled: { type: 'integer', required: true },
                         hidden: { type: 'integer', required: true },
-                      },
-                    },
-                  },
-                  tools: {
-                    type: 'array',
-                    required: true,
-                    items: {
-                      type: 'object',
-                      additionalProperties: false,
-                      properties: {
-                        name: { type: 'string', required: true },
-                        source: { type: 'string', required: true },
-                        enabled: { type: 'boolean', required: true },
-                        base: { type: 'string', required: true },
+                        items: {
+                          type: 'array',
+                          required: true,
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              enabled: { type: 'boolean', required: true },
+                            },
+                          },
+                        },
                       },
                     },
                   },
                   manageAvailable: { type: 'boolean', required: true },
                 },
               },
-              render: (_args, value) => [
-                {
-                  type: 'text',
-                  text:
-                    `${value.total} 个工具：${value.enabled} 个启用、${value.hidden} 个关闭。\n` +
-                    value.sources
-                      .map((s) => `- ${s.label}（${s.id}，${s.mode}）：${s.enabled} 开 / ${s.hidden} 关`)
-                      .join('\n') +
-                    (value.manageAvailable
-                      ? '\n\n用 tools_set 打开或关闭具体工具。'
-                      : '\n\n管理工具本身被关掉了，需要术在界面恢复。'),
-                },
-              ],
+              render: (_args, value) => {
+                const lines = [`${value.total} 个条目：${value.enabled} 个启用、${value.hidden} 个关闭。`]
+                for (const [kind, title] of [['tool', '工具组：'], ['skill', '技能组：']]) {
+                  const groups = value.groups.filter((group) => group.kind === kind)
+                  if (groups.length === 0) continue
+                  lines.push('', title)
+                  for (const group of groups) {
+                    lines.push(`- ${group.label}（${group.id}，${group.mode}）：${group.enabled} 开 / ${group.hidden} 关`)
+                    for (const item of group.items) {
+                      lines.push(`  - ${item.name}：${item.enabled ? '开' : '关'}`)
+                    }
+                  }
+                }
+                lines.push(
+                  '',
+                  value.manageAvailable
+                    ? '用 tools_set 打开或关闭具体条目或整组。'
+                    : '管理工具本身被关掉了，需要术在界面恢复。',
+                )
+                return [{ type: 'text', text: lines.join('\n') }]
+              },
             },
             execute(args, exec) {
               const index = ownerIndexNow()
-              const { key, known, hidden } = viewFor(exec.agent)
-              if (known.length === 0) {
-                throw new Error('tools_list: 这个会话还没有采到工具清单（需要一次工具可见的步骤）')
+              const { entry, key, known, hidden } = viewFor(exec.agent)
+              const skillGroups = entry?.skillGroups ?? []
+              if (known.length === 0 && skillGroups.length === 0) {
+                throw new Error('tools_list: 这个会话还没有采到工具或技能清单（需要一次可见的步骤）')
               }
-              const sources = key === undefined ? {} : rulesFor(key).tools.sources ?? {}
-              const modeOf = (sourceId) => {
-                const state = sources[sourceId]
-                return state === 'on' ? 'all' : state === 'off' ? 'none' : 'inherit'
-              }
+              const current = key === undefined ? { tools: { sources: {} } } : rulesFor(key)
+              const toolSources = current.tools.sources ?? {}
+              const kind = args.kind === 'tool' || args.kind === 'skill' ? args.kind : 'all'
               const filter = typeof args.filter === 'string' ? args.filter : 'all'
-              const only = typeof args.source === 'string' && args.source.length > 0 ? args.source : undefined
+              const only = typeof args.group === 'string' && args.group.length > 0 ? args.group : undefined
 
+              // 展平成行：工具来自快照，技能来自上次技能计划（含所有组）。
               const rows = []
-              for (const toolName of [...known].sort()) {
-                const group = index === undefined ? { id: UNCLASSIFIED.id, label: '未归类' } : classify(toolName, index.owners, index.exact)
-                const isEnabled = !hidden.has(toolName)
-                if (filter === 'enabled' && !isEnabled) continue
-                if (filter === 'disabled' && isEnabled) continue
-                if (only !== undefined && group.id !== only && group.label !== only) continue
-                rows.push({ name: toolName, source: group.id, label: String(group.label ?? group.id), enabled: isEnabled })
-              }
-
-              const sourceMap = new Map()
-              for (const row of rows) {
-                if (!sourceMap.has(row.source)) {
-                  sourceMap.set(row.source, {
-                    id: row.source,
-                    label: row.label,
-                    mode: modeOf(row.source),
-                    enabled: 0,
-                    hidden: 0,
+              if (kind === 'all' || kind === 'tool') {
+                for (const toolName of [...known].sort()) {
+                  const group = index === undefined
+                    ? { id: UNCLASSIFIED.id, label: '未归类' }
+                    : classify(toolName, index.owners, index.exact)
+                  rows.push({
+                    kind: 'tool',
+                    groupId: group.id,
+                    groupLabel: String(group.label ?? group.id),
+                    mode: modeOfState(toolSources[group.id]),
+                    name: toolName,
+                    enabled: !hidden.has(toolName),
                   })
                 }
-                const bucket = sourceMap.get(row.source)
-                if (row.enabled) bucket.enabled += 1
-                else bucket.hidden += 1
+              }
+              if (kind === 'all' || kind === 'skill') {
+                for (const group of skillGroups) {
+                  for (const item of group.items) {
+                    rows.push({
+                      kind: 'skill',
+                      groupId: group.id,
+                      groupLabel: group.label,
+                      mode: group.mode,
+                      name: item.name,
+                      enabled: item.enabled,
+                    })
+                  }
+                }
               }
 
+              const filtered = rows.filter((row) => {
+                if (filter === 'enabled' && !row.enabled) return false
+                if (filter === 'disabled' && row.enabled) return false
+                if (only !== undefined && row.groupId !== only && row.groupLabel !== only) return false
+                return true
+              })
+
+              const buckets = new Map()
+              for (const row of filtered) {
+                const bucketKey = `${row.kind}:${row.groupId}`
+                let bucket = buckets.get(bucketKey)
+                if (bucket === undefined) {
+                  bucket = {
+                    kind: row.kind,
+                    id: row.groupId,
+                    label: row.groupLabel,
+                    mode: row.mode,
+                    enabled: 0,
+                    hidden: 0,
+                    items: [],
+                  }
+                  buckets.set(bucketKey, bucket)
+                }
+                if (row.enabled) bucket.enabled += 1
+                else bucket.hidden += 1
+                bucket.items.push({ name: row.name, enabled: row.enabled })
+              }
+              const groups = [...buckets.values()]
+              for (const group of groups) {
+                group.items.sort((left, right) => left.name.localeCompare(right.name))
+              }
+              const kindRank = (group) => (group.kind === 'tool' ? 0 : 1)
+              groups.sort(
+                (left, right) =>
+                  kindRank(left) - kindRank(right) ||
+                  right.enabled + right.hidden - (left.enabled + left.hidden) ||
+                  left.id.localeCompare(right.id),
+              )
+
               return Promise.resolve({
-                total: rows.length,
-                enabled: rows.filter((row) => row.enabled).length,
-                hidden: rows.filter((row) => !row.enabled).length,
-                sources: [...sourceMap.values()].sort((left, right) => right.enabled + right.hidden - (left.enabled + left.hidden)),
-                tools: rows.map((row) => ({
-                  name: row.name,
-                  source: row.source,
-                  enabled: row.enabled,
-                  base: modeOf(row.source),
-                })),
+                total: filtered.length,
+                enabled: filtered.filter((row) => row.enabled).length,
+                hidden: filtered.filter((row) => !row.enabled).length,
+                groups,
                 manageAvailable: !hidden.has('tools_set'),
               })
             },
             presentCall: (args) => ({
               card: 'generic',
-              title: 'List tools',
+              title: 'List tools and skills',
               kind: 'read',
               rawInput: args,
             }),
@@ -874,24 +1164,30 @@ export function installTuningRuntime({ ctx, service }) {
           defineTool({
             name: 'tools_set',
             description:
-              '开关工具。传 tool + enabled 控制单个工具，传 source + mode 控制整组。单个工具只在来源处于 inherit（单选）模式时有效——整组被设成 all 或 none 时，逐个开关没有意义。改动写进全局规则，永久生效。',
+              '开关工具或技能。单个条目传 kind + name + enabled；整组传 kind + group + mode（all / none / inherit）。kind 为 tool 或 skill。单个条目只在所属组处于 inherit（单选）模式时有效——整组被设成 all 或 none 时，逐个开关没有意义。改动写进全局规则，永久生效。',
             parameters: {
-              tool: {
+              kind: {
                 type: 'string',
-                description: '具体工具名，例如 "mcp__notion__notion-create-pages"。',
+                enum: ['tool', 'skill'],
+                required: true,
+                description: '要改的是工具（tool）还是技能（skill）。',
+              },
+              name: {
+                type: 'string',
+                description: '具体工具名或技能名，例如 "mcp__rea__open_binary" 或 "archify"。',
               },
               enabled: {
                 type: 'boolean',
-                description: 'true 打开，false 关闭。',
+                description: '与 name 一起用：true 打开，false 关闭。',
               },
-              source: {
+              group: {
                 type: 'string',
-                description: '来源 id，例如 "mcp:notion"。与 mode 一起用。',
+                description: '工具组或技能组的 id / 显示名，与 mode 一起用，例如 "mcp:rea" 或 "@tt-a1i/archify-dsh"。',
               },
               mode: {
                 type: 'string',
                 enum: ['all', 'none', 'inherit'],
-                description: 'all 整组启用，none 整组关闭，inherit 回到单选（逐个工具算）。',
+                description: '与 group 一起用：all 整组启用，none 整组关闭，inherit 回到单选（逐个条目算）。',
               },
             },
             output: {
@@ -900,6 +1196,7 @@ export function installTuningRuntime({ ctx, service }) {
                 additionalProperties: false,
                 properties: {
                   ok: { type: 'boolean', required: true },
+                  kind: { type: 'string', required: true },
                   target: { type: 'string', required: true },
                   mode: { type: 'string', required: true },
                   detail: { type: 'string', required: true },
@@ -908,101 +1205,172 @@ export function installTuningRuntime({ ctx, service }) {
               render: (_args, value) => [{ type: 'text', text: value.detail }],
             },
             execute(args, exec) {
-              const { key, known, hidden } = viewFor(exec.agent)
+              const { entry, key, known, hidden } = viewFor(exec.agent)
               if (key === undefined) {
                 throw new Error('tools_set: 这个会话没有关联的 preset，规则无处持久化')
               }
-              const isSourceMode = typeof args.source === 'string' && args.source.length > 0
-              const isToolMode = typeof args.tool === 'string' && args.tool.length > 0
-              if (!isSourceMode && !isToolMode) {
-                throw new Error('tools_set: 要么传 tool + enabled，要么传 source + mode')
+              const kind = args.kind
+              if (kind !== 'tool' && kind !== 'skill') {
+                throw new Error('tools_set: kind 必须是 "tool" 或 "skill"')
+              }
+              const isGroupMode = typeof args.group === 'string' && args.group.length > 0
+              const isNameMode = typeof args.name === 'string' && args.name.length > 0
+              if (!isGroupMode && !isNameMode) {
+                throw new Error('tools_set: 要么传 name + enabled，要么传 group + mode')
+              }
+              if (isGroupMode && isNameMode) {
+                throw new Error('tools_set: name 和 group 不能同时传')
               }
 
-              // setRules 收的是整个 key 的规则（{ tools, skills }），不是 tools 对象本身。
+              // setRules 收的是整个 key 的规则（{ tools, skills }），不是单个对象。
               // 传错会把 rules.json 写成扁平结构，读取侧判定「没配规则」→ 退回内联默认值，
-              // sources 里的整组开关会凭空失效。所以必须取完整规则，只替换 tools 这一层。
+              // sources 里的整组开关会凭空失效。所以必须取完整规则，只替换要改的那一层。
               const full = service.getRules(key) ?? {}
               const currentRules = rulesFor(key)
               const currentTools = normalizeTools(full.tools ?? currentRules.tools, `rules["${key}"].tools`)
-              const next = {
+              const currentSkills = normalizeSkills(full.skills ?? currentRules.skills, `rules["${key}"].skills`)
+              const nextTools = {
                 ...currentTools,
                 deny: [...currentTools.deny],
                 allow: [...currentTools.allow],
                 except: [...currentTools.except],
                 sources: { ...currentTools.sources },
               }
-              const skills = full.skills ?? currentRules.skills
+              const nextSkills = {
+                ...currentSkills,
+                deny: [...currentSkills.deny],
+                sources: { ...currentSkills.sources },
+              }
 
               // ── 整组 ────────────────────────────────────────────────────────
-              if (isSourceMode) {
+              if (isGroupMode) {
                 const mode = args.mode
                 if (mode !== 'all' && mode !== 'none' && mode !== 'inherit') {
-                  throw new Error('tools_set: 传 source 时必须同时给 mode（all / none / inherit）')
+                  throw new Error('tools_set: 传 group 时必须同时给 mode（all / none / inherit）')
                 }
-                const sourceId = resolveSourceId(args.source, exec.agent)
-                if (mode === 'inherit') delete next.sources[sourceId]
-                else next.sources[sourceId] = mode === 'all' ? 'on' : 'off'
-                const { persisted } = service.setRules(key, { ...full, tools: next, skills })
+                if (kind === 'tool') {
+                  const sourceId = resolveSourceId(args.group, exec.agent)
+                  if (mode === 'inherit') delete nextTools.sources[sourceId]
+                  else nextTools.sources[sourceId] = mode === 'all' ? 'on' : 'off'
+                  const { persisted } = service.setRules(key, { ...full, tools: nextTools, skills: nextSkills })
+                  return Promise.resolve({
+                    ok: true,
+                    kind,
+                    target: sourceId,
+                    mode,
+                    detail: `工具组 ${sourceId} 已设为 ${mode}${persisted ? '' : '（仅内存，未能写盘）'}。整组模式下逐个工具开关无效。`,
+                  })
+                }
+                const groupId = resolveSkillGroupId(args.group, exec.agent)
+                if (mode === 'inherit') delete nextSkills.sources[groupId]
+                else nextSkills.sources[groupId] = mode === 'all' ? 'on' : 'off'
+                const { persisted } = service.setRules(key, { ...full, tools: nextTools, skills: nextSkills })
                 return Promise.resolve({
                   ok: true,
-                  target: sourceId,
+                  kind,
+                  target: groupId,
                   mode,
-                  detail: `来源 ${sourceId} 已设为 ${mode}${persisted ? '' : '（仅内存，未能写盘）'}。整组模式下逐个工具开关无效。`,
+                  detail: `技能组 ${groupId} 已设为 ${mode}${persisted ? '' : '（仅内存，未能写盘）'}。整组模式下逐个技能开关无效。`,
                 })
               }
 
-              // ── 单个工具 ────────────────────────────────────────────────────
-              const toolName = args.tool
+              // ── 单个条目 ────────────────────────────────────────────────────
               if (typeof args.enabled !== 'boolean') {
-                throw new Error('tools_set: 传 tool 时必须同时给 enabled（true / false）')
-              }
-              if (!known.includes(toolName)) {
-                throw new Error(`tools_set: 不认识工具 "${toolName}"，先用 tools_list 查准确名字`)
-              }
-              const index = ownerIndexNow()
-              const group = index === undefined
-                ? { id: UNCLASSIFIED.id }
-                : classify(toolName, index.owners, index.exact)
-              const sourceMode = (next.sources ?? {})[group.id]
-              if (sourceMode === 'on' || sourceMode === 'off') {
-                throw new Error(
-                  `tools_set: 来源 ${group.id} 正处在整组模式（${sourceMode === 'on' ? 'all' : 'none'}），` +
-                    '单个工具开关不会生效。先把它设回 inherit（单选），再逐个调。',
-                )
+                throw new Error('tools_set: 传 name 时必须同时给 enabled（true / false）')
               }
 
-              const currentlyEnabled = !hidden.has(toolName)
+              if (kind === 'tool') {
+                const toolName = args.name
+                if (!known.includes(toolName)) {
+                  throw new Error(`tools_set: 不认识工具 "${toolName}"，先用 tools_list 查准确名字`)
+                }
+                const index = ownerIndexNow()
+                const group = index === undefined
+                  ? { id: UNCLASSIFIED.id }
+                  : classify(toolName, index.owners, index.exact)
+                const sourceMode = nextTools.sources[group.id]
+                if (sourceMode === 'on' || sourceMode === 'off') {
+                  throw new Error(
+                    `tools_set: 工具组 ${group.id} 正处在整组模式（${sourceMode === 'on' ? 'all' : 'none'}），` +
+                      '单个工具开关不会生效。先把它设回 inherit（单选），再逐个调。',
+                  )
+                }
+                const currentlyEnabled = !hidden.has(toolName)
+                if (args.enabled === currentlyEnabled) {
+                  return Promise.resolve({
+                    ok: true,
+                    kind,
+                    target: toolName,
+                    mode: 'item',
+                    detail: `${toolName} 本来就是${currentlyEnabled ? '开' : '关'}着的，没有改动。`,
+                  })
+                }
+                if (args.enabled) {
+                  if (!nextTools.except.includes(toolName)) nextTools.except.push(toolName)
+                  nextTools.deny = nextTools.deny.filter((pattern) => pattern !== toolName)
+                } else {
+                  nextTools.except = nextTools.except.filter((pattern) => pattern !== toolName)
+                  if (!nextTools.deny.includes(toolName)) nextTools.deny.push(toolName)
+                }
+                const { persisted } = service.setRules(key, { ...full, tools: nextTools, skills: nextSkills })
+                return Promise.resolve({
+                  ok: true,
+                  kind,
+                  target: toolName,
+                  mode: 'item',
+                  detail: `${toolName} 已${args.enabled ? '打开' : '关闭'}${persisted ? '' : '（仅内存，未能写盘）'}。`,
+                })
+              }
+
+              // ── 单个技能 ────────────────────────────────────────────────────
+              const skillName = args.name
+              let skillGroup
+              let skillItem
+              for (const group of entry?.skillGroups ?? []) {
+                const found = group.items.find((item) => item.name === skillName)
+                if (found !== undefined) {
+                  skillGroup = group
+                  skillItem = found
+                  break
+                }
+              }
+              if (skillGroup === undefined || skillItem === undefined) {
+                throw new Error(`tools_set: 不认识技能 "${skillName}"，先用 tools_list 查准确名字`)
+              }
+              const skillSourceMode = nextSkills.sources[skillGroup.id]
+              if (skillSourceMode === 'on' || skillSourceMode === 'off') {
+                throw new Error(
+                  `tools_set: 技能组 ${skillGroup.id} 正处在整组模式（${skillSourceMode === 'on' ? 'all' : 'none'}），` +
+                    '单个技能开关不会生效。先把它设回 inherit（单选），再逐个调。',
+                )
+              }
+              const currentlyEnabled = skillItem.enabled
               if (args.enabled === currentlyEnabled) {
                 return Promise.resolve({
                   ok: true,
-                  target: toolName,
-                  mode: 'tool',
-                  detail: `${toolName} 本来就是${currentlyEnabled ? '开' : '关'}着的，没有改动。`,
+                  kind,
+                  target: skillName,
+                  mode: 'item',
+                  detail: `${skillName} 本来就是${currentlyEnabled ? '开' : '关'}着的，没有改动。`,
                 })
               }
-
               if (args.enabled) {
-                // 打开：加进 except（即使被某条 deny glob 匹配也保留），
-                // 同时去掉恰好写了它精确名的 deny 条目。
-                if (!next.except.includes(toolName)) next.except.push(toolName)
-                next.deny = next.deny.filter((pattern) => pattern !== toolName)
-              } else {
-                // 关闭：写精确名进 deny，并从 except 移除（否则会被它救回来）。
-                next.except = next.except.filter((pattern) => pattern !== toolName)
-                if (!next.deny.includes(toolName)) next.deny.push(toolName)
+                nextSkills.deny = nextSkills.deny.filter((name) => name !== skillName)
+              } else if (!nextSkills.deny.includes(skillName)) {
+                nextSkills.deny.push(skillName)
               }
-
-              const { persisted } = service.setRules(key, { ...full, tools: next, skills })
+              const { persisted } = service.setRules(key, { ...full, tools: nextTools, skills: nextSkills })
               return Promise.resolve({
                 ok: true,
-                target: toolName,
-                mode: 'tool',
-                detail: `${toolName} 已${args.enabled ? '打开' : '关闭'}${persisted ? '' : '（仅内存，未能写盘）'}。`,
+                kind,
+                target: skillName,
+                mode: 'item',
+                detail: `${skillName} 已${args.enabled ? '打开' : '关闭'}${persisted ? '' : '（仅内存，未能写盘）'}。`,
               })
             },
             presentCall: (args) => ({
               card: 'generic',
-              title: 'Set tool state',
+              title: 'Set tool or skill state',
               kind: 'other',
               rawInput: args,
             }),

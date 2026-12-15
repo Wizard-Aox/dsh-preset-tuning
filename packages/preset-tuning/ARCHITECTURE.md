@@ -3,8 +3,8 @@
 按 preset 裁剪「模型在这个会话里能看到什么」：**工具过滤** + **提示词注入**，并带一个网页配置界面。
 
 ```
-Host 运行期   runtime.js    监听 agent/created → 按 preset id 施加工具掩码 + 技能影子
-+ 说明段落 + tools_list / tools_set（注册在 profile 平面）
+Host 运行期   runtime.js    监听 agent/created / tools/change → 按 preset id 施加工具掩码 + 技能影子
++ 常驻的组级说明段落 + tools_list / tools_set（统一管理工具与技能，注册在 profile 平面）
 Profile 平面  index.js      Host 服务：规则、工具清单、基线、排序；开 POST /api/tuning
 浏览器  半侧  client.js     设置 → 插件 → 注入筛选（挂在同一行上）
 旧版兼容      preset.js     仅保留旧 preset 行可用：prompt 段落 + 旧内联规则默认值

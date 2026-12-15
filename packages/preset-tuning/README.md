@@ -69,30 +69,40 @@ preset 都会出现在「注入筛选」页面的 preset 选择中。
 
 ## 给 Agent 的两个工具
 
-插件会注册两个工具，让模型自己查、自己开关：
+插件会注册两个工具，让模型自己查、自己开关（v0.6.0 起统一管理工具与技能）：
 
 ```
-tools_list   { filter?, source? }     列出全部工具（含被隐藏的）及启停状态
-tools_set    { tool, enabled }        单个工具，仅在来源为「单选」时有效
-             { source, mode }         整组：all / none / inherit
+tools_list   { kind?, filter?, group? }  列出工具与技能（含被隐藏的）及启停状态
+                                         kind = all（默认）/ tool / skill
+tools_set    { kind, name, enabled }     单个条目（工具或技能），仅在所属组为 inherit 时有效
+             { kind, group, mode }       整组：all / none / inherit
 ```
+
+`tools_list` 返回 `{ total, enabled, hidden, groups, manageAvailable }`，
+其中 `groups[]` 每项是 `{ kind, id, label, mode, enabled, hidden, items: [{ name, enabled }] }`。
 
 它们注册在 profile 平面（全局工具），因此**和普通工具一样受 deny 管**——想让 Agent 不能改工具，把 `tools_set` 写进 `deny` 就行，不需要第二套权限系统。只留 `tools_list` 就是“只能看不能改”。
 
 `tools_set` 的改动写进 `rules.json`，永久生效且对所有会话可见。
 
-## 工具可用性说明是自动生成的
+## 工具与技能可用性说明是自动生成的
 
-插件会往系统提示词里插一段，按实际隐藏情况生成：
+插件会往系统提示词里插一段常驻概览，覆盖所有工具组与技能组（组名后标出三态模式），明细由模型按需调 `tools_list` 拉取：
 
 ```
-# 工具可用性说明
+# 工具与技能可用性
 
-可用工具（102/398）
-已删减：notion 55/77、rea 0/274；其余 23 组未改动
+工具（可用 48/333）
+- mcp:rea（none）：0/12
+- tool-fs（inherit）：5/5
+...
+
+技能（可用 3/5）
+- @tt-a1i/archify-dsh（none）：0/1
+...
 ```
 
-规则一变文本跟着变，所以不会出现“说关了日历、其实早开了”这种假话。没有删减时整段消失。
+规则或工具清单一变文本跟着变，所以不会出现“说关了日历、其实早开了”这种假话。
 
 ## 归属怎么来的
 
